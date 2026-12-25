@@ -3,6 +3,7 @@
 
   git burn backfill 10 app.py [args]   measure the last 10 commits, draw the heatmap
   git burn run app.py [args...]        measure CPU time while the script runs
+  git burn compare app.py [args]       did my edit help? compares with the last commit
   git burn run --mem app.py [args...]  measure memory instead (Python only)
   git burn run app.ts                  also: app.js, go run ., go test, cargo run
   git burn app.py                      CPU per line, next to who wrote it
@@ -10,6 +11,7 @@
   git burn app.py --dollars --bill 400 split a $400 monthly bill across lines
   git burn top [--mem | --dollars --bill 400]   leaderboard by author
   git burn map app.py [--bill 400]     heatmap: lines down, versions across (HTML)
+  git burn mcp                         lets coding agents use all this (an MCP server)
 """
 import argparse
 import base64
@@ -37,6 +39,7 @@ import urllib.parse
 from collections import defaultdict
 
 VERSION = "0.1.0"
+MCP_SERVER_INFO = {"name": "git-burn", "version": VERSION}
 SAMPLE_SECONDS = 0.005
 LINE_TIMING_NANOSECONDS = 500_000
 MOST_LINES_TIMED = 2000
@@ -47,7 +50,13 @@ MEMORY_STACK_DEPTH = 25
 MISSED_PEAK_SHARE = 0.8
 VERSIONS_KEPT = 100
 RESULT_FILE = "result.json"
+LINES_AFTER_RUN = 5
+MOST_LINES_REPORTED = 50
 SECONDS_TO_STOP = 3
+SECONDS_TO_CLEAN_UP = 20
+SECONDS_BETWEEN_REPORTS = 3
+FEWEST_RUNS_TO_COMPARE = 3
+SMALLEST_REAL_CHANGE = 0.03
 SKIPPED_FOLDERS = {"site-packages", "dist-packages", ".venv", "venv", "node_modules", "vendor", ".git"}
 
 
@@ -465,9 +474,15 @@ def command_run(arguments):
     parser.add_argument("--scratch", help=argparse.SUPPRESS)
     # Set by backfill --keep-script: the script is not part of the commit being measured.
     parser.add_argument("--hide-script", action="store_true", help=argparse.SUPPRESS)
+    # Set by git burn itself, after it chose which Python to use.
+    parser.add_argument("--python-chosen", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("target")
     parser.add_argument("target_arguments", nargs=argparse.REMAINDER)
     options = parser.parse_args(arguments)
+    if not options.python_chosen:
+        python = choose_python(options)
+        if python is not None and python != sys.executable:
+            os.execv(python, [python, os.path.realpath(__file__), *run_arguments(options)])
 
     paths = RepoPaths(repo_root())
     kind = "mem" if options.mem else "cpu"
@@ -525,6 +540,73 @@ def command_run(arguments):
                          options.scratch)
 
 
+def run_arguments(options):
+    """Builds the same `run` command again, for the Python that was chosen."""
+    arguments = ["run", "--python-chosen"]
+    if options.mem:
+        arguments.append("--mem")
+    if options.scratch:
+        arguments += ["--scratch", options.scratch]
+    if options.module:
+        arguments.append("-m")
+    return [*arguments, options.target, *options.target_arguments]
+
+
+def choose_python(options):
+    """Finds the Python that has the project's packages. Returns None for other languages.
+
+    git burn may be installed with a Python of its own, which does not have them. Also takes the
+    word `python` off the command, as in `git burn run python app.py`.
+    """
+    named_python = None
+    if re.fullmatch(r"python[\d.]*", os.path.basename(options.target)):
+        named_python = options.target
+        words = options.target_arguments
+        if words[:1] == ["-m"]:
+            options.module = True
+            words = words[1:]
+        if not words or words[0].startswith("-"):
+            fail("after python, give a script or -m and a module, without other options")
+        options.target, options.target_arguments = words[0], words[1:]
+    if not options.module and language_of(options.target) != "python":
+        return None
+
+    python = None
+    if named_python is not None and os.sep in named_python:
+        python = os.path.abspath(named_python)
+    folders = [os.getcwd(), repo_root()]
+    environments = [os.environ.get("VIRTUAL_ENV")]
+    environments += [os.path.join(folder, name) for folder in folders for name in (".venv", "venv")]
+    for environment in environments:
+        if python is None and environment:
+            candidate = os.path.join(os.path.abspath(environment), "bin", "python")
+            if os.path.exists(candidate):
+                python = candidate
+    if python is None and (named_python is not None or has_own_environment()):
+        own_folder = os.path.dirname(sys.executable) if has_own_environment() else None
+        search = [folder for folder in os.environ.get("PATH", "").split(os.pathsep)
+                  if folder != own_folder]
+        python = shutil.which(named_python or "python3", path=os.pathsep.join(search))
+        if python is None and named_python == "python":  # macOS only has python3
+            python = shutil.which("python3", path=os.pathsep.join(search))
+        if python is None and named_python is not None:
+            fail(f"could not find {named_python}")
+    if python is None or python == sys.executable:
+        return sys.executable
+    checked = subprocess.run([python, "-c", "import sys; print(sys.version_info >= (3, 9))"],
+                             capture_output=True, encoding="utf-8")
+    if checked.stdout.strip() != "True":
+        fail(f"{python} does not work, or is older than Python 3.9")
+    return python
+
+
+def has_own_environment():
+    """Whether git burn was installed on its own, with pipx, `uv tool` or uvx."""
+    is_tool = any(os.path.exists(os.path.join(sys.prefix, name))
+                  for name in ("pipx_metadata.json", "uv-receipt.toml"))
+    return is_tool or os.path.join("uv", "archive-") in sys.prefix
+
+
 JAVASCRIPT_ENDINGS = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
 # Flags of `go run` whose value is a separate word, so that it is not taken for the package.
 GO_FLAGS_WITH_VALUE = {
@@ -532,9 +614,15 @@ GO_FLAGS_WITH_VALUE = {
     "-gcflags", "-installsuffix", "-ldflags", "-mod", "-modfile", "-pgo", "-pkgdir", "-tags"}
 GO_FLAGS_REFUSED = {"-C", "-exec", "-o", "-overlay", "-toolexec"}
 FEW_GO_SAMPLES = 20
+UNSUPPORTED_RUNNERS = {
+    "npm", "npx", "yarn", "pnpm", "bun", "deno", "tsx", "ts-node", "uv", "uvx", "poetry", "make",
+    "java", "ruby", "docker"}
 
 
 def language_of(target):
+    if target in UNSUPPORTED_RUNNERS and not os.path.exists(target):
+        fail(f"cannot measure `{target}`. Give the file it runs instead, such as: "
+             "git burn run app.ts")
     if target == "node" or target.endswith(JAVASCRIPT_ENDINGS):
         return "node"
     if target == "go" or target.endswith(".go"):
@@ -702,7 +790,7 @@ LINUX_CALLS_THAT_WORK = (
     "getdents64", "mmap64", "munmap", "madvise", "mprotect", "unlink", "rename", "mkdir", "rmdir",
     "ftruncate64", "copy_file_range", "sendfile64")
 LINUX_CALL_INSTRUCTIONS = (b"\x0f\x05", b"\x01\x00\x00\xd4")  # x86-64 and ARM
-RUNNING, IN_SYSTEM, WAITING = "running", "in system", "waiting"
+RUNNING, IN_SYSTEM, WAITING, UNCLEAR = "running", "in system", "waiting", "unclear"
 
 
 class SystemLibrary:
@@ -737,7 +825,8 @@ class SystemLibrary:
         if not self.code[max(0, offset - 4):offset].endswith(LINUX_CALL_INSTRUCTIONS):
             return RUNNING  # an ordinary function, such as memcpy
         is_working = any(call <= address < call + 256 for call in self.calls)
-        return IN_SYSTEM if is_working else WAITING
+        # Newer Linux libraries make many calls from one shared place, so this is common there.
+        return IN_SYSTEM if is_working else UNCLEAR
 
 
 V8_WRITING_LOG = 9  # what V8 says it is doing while it writes the log git burn asked for
@@ -798,10 +887,18 @@ def charge_v8_logs(logs, cpu_seconds, reader):
     running = [tick for log in logs for tick in log.ticks if tick["activity"] == RUNNING]
     in_system = [tick for log in logs for tick in log.ticks
                  if tick["activity"] == IN_SYSTEM and tick["calls"]]
+    unclear = [tick for log in logs for tick in log.ticks
+               if tick["activity"] == UNCLEAR and tick["calls"]]
     for log in logs:
         reader.source_files.update(log.files)
     running_seconds = sum(tick["elapsed"] for tick in running) / 1e6
     in_system_seconds = sum(tick["elapsed"] for tick in in_system) / 1e6
+    if cpu_seconds is not None and unclear:
+        unclear_seconds = sum(tick["elapsed"] for tick in unclear) / 1e6
+        if in_system_seconds + unclear_seconds <= 1.1 * (cpu_seconds - running_seconds):
+            # The program really used that much CPU time, so it was working and not waiting.
+            in_system += unclear
+            in_system_seconds += unclear_seconds
     running_share = 1.0
     system_share = 0.0  # older Node cannot tell waiting from working, so leave it out
     if cpu_seconds is not None:
@@ -1750,7 +1847,7 @@ def build_rust(cargo, flags, reader):
     prefix = "CARGO_PROFILE_" + profile_name.upper().replace("-", "_")
     environment = {
         **os.environ,
-        "CARGO_TARGET_DIR": rust_target_folder(workspace, reader.scratch),
+        "CARGO_TARGET_DIR": rust_target_folder(workspace, reader.scratch if reader.checkout else None),
         f"{prefix}_DEBUG": "line-tables-only",
         f"{prefix}_STRIP": "none",
     }
@@ -1894,17 +1991,49 @@ def save_profile(meter, root, destination, history_path, kind, version, script_p
     write_json(destination, {"total": meter.total, "files": files})
     version["missed_peak"] = meter.missed_peak
     save_to_history(history_path, kind, version, meter.total, files, root)
+    result = summarize(meter, root, files)
     if scratch:
         # Tells backfill that this very run was measured, and not some earlier one.
-        write_json(os.path.join(scratch, RESULT_FILE),
-                   {"total": meter.total, "missed_peak": meter.missed_peak})
+        write_json(os.path.join(scratch, RESULT_FILE), result)
     measured = format_cost(meter.total, meter.unit) + missed_peak_note(meter.missed_peak)
     print(f"\ngit burn: measured {measured} across {len(files)} file(s)", file=sys.stderr)
-    placed = sum(sum(measured_file["lines"].values()) for measured_file in files.values())
-    if placed < meter.total / 2 and kind == "cpu":
-        elsewhere = format_cost(meter.total - placed, meter.unit)
-        print(f"git burn: {elsewhere} of it was not on a line of your files, such as starting up "
-              "or clearing memory", file=sys.stderr)
+    if not scratch:
+        print("\n".join(line_report(result, LINES_AFTER_RUN)), file=sys.stderr)
+
+
+def summarize(meter, root, files):
+    lines = []
+    for path, measured_file in files.items():
+        with open(os.path.join(root, path), encoding="utf-8", errors="replace") as source:
+            code_lines = split_lines(source.read())
+        for number, cost in measured_file["lines"].items():
+            code = code_lines[int(number) - 1] if int(number) <= len(code_lines) else ""
+            if cost > 0:
+                lines.append({"path": path, "line": int(number), "cost": cost, "code": code.strip()})
+    lines.sort(key=lambda line: -line["cost"])
+    return {"total": meter.total, "unit": meter.unit, "missed_peak": meter.missed_peak,
+            "placed": sum(line["cost"] for line in lines), "lines": lines[:MOST_LINES_REPORTED]}
+
+
+def line_report(result, limit):
+    """The most expensive lines, as rows of text."""
+    total = max(result["total"], 1e-9)
+    rows = []
+    for line in result["lines"][:limit]:
+        if line["cost"] < 0.005 * total:
+            break
+        place = f"{printable(line['path'])}:{line['line']}"
+        cost = format_cost(line["cost"], result["unit"])
+        rows.append((cost, f"{line['cost'] / total:.0%}", place, printable(line["code"])[:100]))
+    widths = [max((len(row[column]) for row in rows), default=0) for column in range(3)]
+    texts = [f"  {cost:>{widths[0]}}  {share:>{widths[1]}}  {place:<{widths[2]}}  {code}"
+             for cost, share, place, code in rows]
+    elsewhere = result["total"] - result["placed"]
+    if elsewhere > 0.05 * total:
+        texts.append(f"  {format_cost(elsewhere, result['unit']):>{widths[0]}}  "
+                     f"{elsewhere / total:>{widths[1]}.0%}  not on a line of your files, such as "
+                     "starting up or clearing memory")
+    return texts
 
 
 def missed_peak_note(missed_peak):
@@ -2233,18 +2362,14 @@ def command_backfill(arguments):
     options = parser.parse_args(arguments)
     if not 1 <= options.count <= VERSIONS_KEPT:
         parser.error(f"count must be between 1 and {VERSIONS_KEPT}")
+    python = choose_python(options) or sys.executable
     if options.keep_script and options.module:
         parser.error("--keep-script needs a script file, not -m")
     language = "python" if options.module else language_of(options.target)
     if options.mem and language != "python":
         parser.error("--mem only works with Python for now")
 
-    root = repo_root()
-    # Git sets these for hooks. They would point its commands at the user's own files.
-    for name in git("rev-parse", "--local-env-vars").split():
-        os.environ.pop(name, None)
-    if repo_root() != root:
-        fail("GIT_DIR points at another repo")
+    root = forget_git_variables()
     script = None
     script_path = None
     if not options.module:
@@ -2261,10 +2386,7 @@ def command_backfill(arguments):
     commits = recent_commits(root, options.count, file_to_draw)
     confirm_backfill(options, root, commits)
 
-    # Turns a polite kill or a closed terminal into an exit that still cleans up.
-    for signal_number in (signal.SIGTERM, signal.SIGHUP):
-        if signal.getsignal(signal_number) != signal.SIG_IGN:
-            signal.signal(signal_number, lambda number, _frame: sys.exit(128 + number))
+    clean_up_when_stopped()
 
     measured = []
     session = os.path.realpath(tempfile.mkdtemp(prefix="git-burn-"))
@@ -2274,7 +2396,7 @@ def command_backfill(arguments):
             print(f"[{position:>{len(str(len(commits)))}}/{len(commits)}] {commit[:7]} "
                   f"{printable(subject[:40]):<40} ", end="", flush=True)
             costs, problem = measure_commit(
-                root, commit, language, script, script_path, options, session)
+                root, commit, language, python, script, script_path, options, session)
             if costs:
                 measured.append(commit)
             elif problem.endswith("is not in this commit"):
@@ -2311,7 +2433,60 @@ def command_backfill(arguments):
     write_map(root, file_to_draw, versions, options.bill, output_path)
     if file_to_draw != script_path and not options.file:
         print(f"\nDrawing {file_to_draw}, the most expensive file. Use --file to pick another.")
+    biggest_rise = describe_biggest_rise(measured)
+    if biggest_rise:
+        print("\n" + biggest_rise)
     print(f"\nHeatmap of {len(measured)} commit(s): {output_path}")
+
+
+def describe_biggest_rise(commits):
+    """Names the commit, and its line, that made the program most expensive."""
+    entries = {entry["commit"]: entry for entry in load_history()
+               if entry["kind"] == "cpu" and not entry["dirty"]}
+    entries = [entries[commit] for commit in commits if commit in entries]
+    biggest = None
+    for before, after in zip(entries, entries[1:]):
+        rise = after["total"] - before["total"]
+        if rise > 0.1 * before["total"] and (biggest is None or rise > biggest[0]):
+            biggest = (rise, before, after)
+    if biggest is None:
+        return None
+    rise, before, after = biggest
+    old_costs = defaultdict(float)
+    for path, measured_file in before["files"].items():
+        code_lines = split_lines(measured_file["code"])
+        for number, cost in measured_file["lines"].items():
+            old_costs[path, code_lines[int(number) - 1].strip()] += cost
+    line_rises = []
+    for path, measured_file in after["files"].items():
+        code_lines = split_lines(measured_file["code"])
+        for number, cost in measured_file["lines"].items():
+            code = code_lines[int(number) - 1].strip()
+            line_rises.append((cost - old_costs[path, code], path, int(number), code))
+    text = (f"Biggest rise: {after['commit'][:7]} {printable(after['subject'][:60])}, "
+            f"+{format_cost(rise, 'seconds')}")
+    if line_rises:
+        line_rise, path, number, code = max(line_rises)
+        if line_rise > 0.2 * rise:
+            text += f"\n  mostly {printable(path)}:{number}  {printable(code)[:100]}"
+    return text
+
+
+def forget_git_variables():
+    """Git sets variables for hooks. They would point its commands at the user's own files."""
+    root = repo_root()
+    for name in git("rev-parse", "--local-env-vars").split():
+        os.environ.pop(name, None)
+    if repo_root() != root:
+        fail("GIT_DIR points at another repo")
+    return root
+
+
+def clean_up_when_stopped():
+    """Turns a polite kill or a closed terminal into an exit that still cleans up."""
+    for signal_number in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(signal_number) != signal.SIG_IGN:
+            signal.signal(signal_number, lambda number, _frame: sys.exit(128 + number))
 
 
 def path_in_repo(root, filename):
@@ -2347,60 +2522,34 @@ def confirm_backfill(options, root, commits):
     if git("-C", root, "status", "--porcelain", "--untracked-files=no").strip():
         print("Your uncommitted edits are not included.")
     if not options.yes:
-        if not sys.stdin.isatty():
-            fail("add --yes to run without being asked")
-        try:
-            answer = input("Continue? [y/N] ")
-        except (EOFError, KeyboardInterrupt):
-            answer = ""
-        if answer.strip().lower() not in ("y", "yes"):
-            fail("nothing was run")
+        ask_to_continue()
     print()
 
 
-def measure_commit(root, commit, language, script, script_path, options, session):
+def ask_to_continue():
+    if not sys.stdin.isatty():
+        fail("add --yes to run without being asked")
+    try:
+        answer = input("Continue? [y/N] ")
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    if answer.strip().lower() not in ("y", "yes"):
+        fail("nothing was run")
+
+
+def measure_commit(root, commit, language, python, script, script_path, options, session):
     """Runs the program in a temporary copy of one commit. Returns (costs, problem)."""
     folder = os.path.join(session, commit[:12])
     os.makedirs(folder)
-    # Keeps the project's folder name, in case the script looks at it.
-    worktree = os.path.join(folder, os.path.basename(root))
+    worktree = copy_path_for(root, folder)
     costs = []
     try:
-        added = subprocess.run(
-            ["git", "-C", root, *GIT_WITHOUT_HOOKS,
-             "worktree", "add", "--quiet", "--detach", worktree, commit],
-            capture_output=True, encoding="utf-8", errors="replace")
-        if added.returncode != 0:
-            return costs, f"skipped: {last_line(added.stderr) or 'git could not check it out'}"
-        # Start from the same subfolder the user is in.
-        start_folder = os.path.join(worktree, os.path.relpath(os.path.realpath(os.getcwd()), root))
-        start_folder = os.path.normpath(start_folder)
-        if options.keep_script:
-            copied_script = os.path.join(worktree, script_path)
-            script_folder = os.path.dirname(copied_script)
-            # In an old commit, this may be a link to somewhere outside the copy.
-            if not is_inside(script_folder, worktree):
-                return costs, f"skipped: {os.path.dirname(script_path)} is a link in this commit"
-            os.makedirs(script_folder, exist_ok=True)
-            if os.path.lexists(copied_script):
-                os.remove(copied_script)
-            shutil.copyfile(os.path.join(root, script_path), copied_script)
-        if script_path is not None and not os.path.isfile(os.path.join(worktree, script_path)):
-            return costs, f"skipped: {script_path} is not in this commit"
-        if not os.path.isdir(start_folder):
-            return costs, "skipped: the folder you are in is not in this commit"
-        if language == "node":
-            problem = copy_node_packages(root, worktree)
-            if problem is not None:
-                return costs, f"skipped: {problem}"
-
-        command_words = []
-        for word in [options.target, *options.target_arguments]:
-            if word == script and script_path is not None:
-                word = os.path.relpath(os.path.join(worktree, script_path), start_folder)
-            command_words.append(word_for_copy(word, root, worktree))
+        start_folder, command_words, problem = prepare_copy(
+            root, commit, language, script, script_path, options, options.keep_script, worktree)
+        if problem is not None:
+            return costs, f"skipped: {problem}"
         for kind in (["cpu", "mem"] if options.mem else ["cpu"]):
-            command = [sys.executable, os.path.realpath(__file__), "run",
+            command = [python, os.path.realpath(__file__), "run", "--python-chosen",
                        "--backfill-from", root, "--scratch", session]
             if kind == "mem":
                 command.append("--mem")
@@ -2427,6 +2576,52 @@ def measure_commit(root, commit, language, script, script_path, options, session
         return costs, None
     finally:
         remove_worktree(root, worktree, folder)
+
+
+def copy_path_for(root, folder):
+    # Keeps the project's folder name, in case the program looks at it.
+    return os.path.join(folder, os.path.basename(root))
+
+
+def prepare_copy(root, commit, language, script, script_path, options, use_todays_script, worktree):
+    """Checks out a commit into a temporary folder.
+
+    Returns the folder to start in, the program's command there, and a problem or None.
+    """
+    added = subprocess.run(
+        ["git", "-C", root, *GIT_WITHOUT_HOOKS,
+         "worktree", "add", "--quiet", "--detach", worktree, commit],
+        capture_output=True, encoding="utf-8", errors="replace")
+    if added.returncode != 0:
+        return None, None, last_line(added.stderr) or "git could not check it out"
+    # Start from the same subfolder the user is in.
+    start_folder = os.path.join(worktree, os.path.relpath(os.path.realpath(os.getcwd()), root))
+    start_folder = os.path.normpath(start_folder)
+    if use_todays_script:
+        copied_script = os.path.join(worktree, script_path)
+        script_folder = os.path.dirname(copied_script)
+        # In an old commit, this may be a link to somewhere outside the copy.
+        if not is_inside(script_folder, worktree):
+            return None, None, f"{os.path.dirname(script_path)} is a link in this commit"
+        os.makedirs(script_folder, exist_ok=True)
+        if os.path.lexists(copied_script):
+            os.remove(copied_script)
+        shutil.copyfile(os.path.join(root, script_path), copied_script)
+    if script_path is not None and not os.path.isfile(os.path.join(worktree, script_path)):
+        return None, None, f"{script_path} is not in this commit"
+    if not os.path.isdir(start_folder):
+        return None, None, "the folder you are in is not in this commit"
+    if language == "node":
+        problem = copy_node_packages(root, worktree)
+        if problem is not None:
+            return None, None, problem
+
+    command_words = []
+    for word in [options.target, *options.target_arguments]:
+        if word == script and script_path is not None:
+            word = os.path.relpath(os.path.join(worktree, script_path), start_folder)
+        command_words.append(word_for_copy(word, root, worktree))
+    return start_folder, command_words, None
 
 
 def is_inside(path, folder):
@@ -2479,16 +2674,16 @@ def copy_node_packages(root, worktree):
     return None
 
 
-def run_quietly(command, folder, output_path):
+def run_quietly(command, folder, output_path, printed_path=os.devnull):
     """Returns None if the command worked, or a short reason why it did not."""
     environment = {**os.environ, "PWD": folder}
     for name in ("OLDPWD", "INIT_CWD"):
         environment.pop(name, None)  # these would point at the user's own files
-    with open(output_path, "w+", encoding="utf-8", errors="replace") as output:
+    with open(output_path, "w+", encoding="utf-8", errors="replace") as output, \
+            open(printed_path, "wb") as printed:
         # In its own group, so that everything it starts can be stopped with it.
         process = subprocess.Popen(command, cwd=folder, env=environment, start_new_session=True,
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                   stderr=output)
+                                   stdin=subprocess.DEVNULL, stdout=printed, stderr=output)
         try:
             exit_code = process.wait()
         finally:
@@ -2580,6 +2775,520 @@ def remove_folder(folder):
         shutil.rmtree(folder, ignore_errors=True)
         if os.path.exists(folder):
             print(f"\ngit burn: could not remove {folder}", file=sys.stderr)
+
+
+def command_compare(arguments):
+    parser = argparse.ArgumentParser(
+        prog="git burn compare",
+        description="Runs your program as it is now and as it was in a commit, taking turns, and "
+                    "says whether it really got cheaper. Options go before the program.")
+    parser.add_argument("--with", dest="commit", default="HEAD",
+                        help="the commit to compare with (default: the last one, HEAD)")
+    parser.add_argument("--runs", type=int, default=5, help="runs of each version (default: 5)")
+    parser.add_argument("--yes", action="store_true", help="do not ask before running")
+    parser.add_argument("-m", dest="module", action="store_true", help="run a module")
+    parser.add_argument("target")
+    parser.add_argument("target_arguments", nargs=argparse.REMAINDER)
+    options = parser.parse_args(arguments)
+    if not FEWEST_RUNS_TO_COMPARE <= options.runs <= 50:
+        parser.error(f"--runs must be between {FEWEST_RUNS_TO_COMPARE} and 50")
+    python = choose_python(options) or sys.executable
+    language = "python" if options.module else language_of(options.target)
+
+    root = forget_git_variables()
+    commit = git("rev-parse", "--verify", "--quiet", "--end-of-options",
+                 options.commit + "^{commit}", check=False).strip()
+    if not commit:
+        fail(f"no such commit: {options.commit}")
+    changed = git("-C", root, "diff", "--name-only", commit, "--", check=False).strip()
+    untracked = git("-C", root, "ls-files", "--others", "--exclude-standard").strip()
+    if not changed and not untracked:
+        fail(f"your files are the same as in {options.commit}. Use --with to pick an earlier commit")
+    script = None
+    script_path = None
+    if not options.module:
+        script = script_among(options.target, options.target_arguments)
+        if script is not None:
+            script_path = path_in_repo(root, script)
+            if not os.path.isfile(script):
+                fail(f"no such script: {script}")
+    is_new_script = script_path is not None and not git(
+        "-C", root, "ls-tree", "--name-only", commit, "--", script_path, check=False).strip()
+
+    module_flag = ["-m"] if options.module else []
+    shown_command = shlex.join([*module_flag, options.target, *options.target_arguments])
+    print(f"This runs your program {2 * options.runs} times, half of them in a copy of "
+          f"{commit[:7]}:\n\n  {shown_command}\n\nEvery run is real.")
+    if not options.yes:
+        ask_to_continue()
+
+    clean_up_when_stopped()
+    session = os.path.realpath(tempfile.mkdtemp(prefix="git-burn-"))
+    folder = os.path.join(session, commit[:12])
+    os.makedirs(folder)
+    worktree = copy_path_for(root, folder)
+    results = {"before": [], "now": []}
+    printed = {"before": set(), "now": set()}
+    try:
+        start_folder, command_words, problem = prepare_copy(
+            root, commit, language, script, script_path, options, is_new_script, worktree)
+        if problem is not None:
+            fail(f"cannot run {commit[:7]}: {problem}")
+        run = [python, os.path.realpath(__file__), "run", "--python-chosen", "--scratch", session]
+        plans = {
+            "before": ([*run, "--backfill-from", root, *module_flag, *command_words], start_folder),
+            "now": ([*run, *module_flag, options.target, *options.target_arguments], os.getcwd())}
+        result_path = os.path.join(session, RESULT_FILE)
+        printed_path = os.path.join(session, "printed.txt")
+        for turn in range(options.runs):
+            print(f"[{turn + 1}/{options.runs}]", end=" ", flush=True)
+            for name, (command, run_folder) in plans.items():
+                if os.path.exists(result_path):
+                    os.remove(result_path)
+                problem = run_quietly(command, run_folder, os.path.join(session, "output.txt"),
+                                      printed_path)
+                if problem is None and not os.path.isfile(result_path):
+                    problem = "it ended before it could be measured"
+                if problem is not None:
+                    print(flush=True)
+                    version = commit[:7] if name == "before" else "your current files"
+                    fail(f"the run of {version} failed: {printable(problem)}")
+                with open(result_path) as source:
+                    results[name].append(json.load(source))
+                printed[name].add(file_hash(printed_path))
+                print(f"{name} {format_cost(results[name][-1]['total'], 'seconds')}  ",
+                      end="", flush=True)
+            print(flush=True)
+    except KeyboardInterrupt:
+        print("\ngit burn: stopped. The temporary copy was removed.", file=sys.stderr)
+        sys.exit(130)
+    finally:
+        remove_worktree(root, worktree, folder)
+        remove_folder(session)
+
+    print("\n" + comparison_verdict(results["before"], results["now"]))
+    if is_new_script:
+        print(f"{script_path} is not in {commit[:7]}, so both used today's copy.")
+    if len(printed["before"]) > 1 or len(printed["now"]) > 1:
+        print("What it prints differs from run to run, so it cannot tell whether that changed.")
+    elif printed["before"] == printed["now"]:
+        print("Both print exactly the same.")
+    else:
+        print("WARNING: they print different things. Check that the change is still correct.")
+    print(f"\nBefore, in {commit[:7]}:")
+    print("\n".join(line_report(middle_run(results["before"]), LINES_AFTER_RUN)))
+    print("\nNow:")
+    print("\n".join(line_report(middle_run(results["now"]), LINES_AFTER_RUN)))
+
+
+def middle_run(results):
+    return sorted(results, key=lambda result: result["total"])[len(results) // 2]
+
+
+def comparison_verdict(before, now):
+    """Only claims a difference if every run of one version beat every run of the other."""
+    old_totals = [result["total"] for result in before]
+    new_totals = [result["total"] for result in now]
+    old, new = middle_run(before)["total"], middle_run(now)["total"]
+    change = f"{format_cost(old, 'seconds')} -> {format_cost(new, 'seconds')} of CPU time"
+    is_big = abs(new - old) >= SMALLEST_REAL_CHANGE * old
+    if max(new_totals) < min(old_totals) and is_big:
+        return f"CHEAPER: {1 - new / old:.0%} less, {change}. True in every one of the runs."
+    if min(new_totals) > max(old_totals) and is_big:
+        return f"MORE EXPENSIVE: {new / max(old, 1e-9) - 1:.0%} more, {change}. True in every one of the runs."
+    return f"NO CLEAR DIFFERENCE: {change}, but the runs overlap or are under 3% apart."
+
+
+MCP_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+MCP_INSTRUCTIONS = """\
+Use these tools to make code cheaper to run, and to prove it.
+1. measure, with a command that does realistic work for about a second or more. If nothing suitable
+   exists, write a small benchmark script and measure that.
+2. Improve the most expensive line first. Costs include the library code that a line calls. A line
+   under 5% is rarely worth touching.
+3. compare, before telling the user that something got faster. Report its verdict as it is, also
+   when it finds no clear difference. If it warns that the output changed, the change may be wrong.
+4. Run the project's tests: these tools do not check that the code is correct.
+Costs are CPU time. Waiting for a network, a disk or a database is not in them.
+Every tool really runs the program, so do not use one that sends, deletes or charges anything."""
+COMMAND_SCHEMA = {
+    "type": "array", "items": {"type": "string"}, "minItems": 1,
+    "description": 'The command, one word per item: ["python", "app.py"], ["python", "-m", "shop"], '
+                   '["node", "app.js"], ["app.ts"], ["go", "run", "."], ["go", "test", "-bench=.", '
+                   '"-benchtime=1000x", "."] or ["cargo", "run"]. No shell syntax, npm or npx.'}
+DIRECTORY_SCHEMA = {
+    "type": "string",
+    "description": "Full path of the folder to run it in, inside a git repo. "
+                   "Default: where this server was started."}
+TIMEOUT_SCHEMA = {"type": "integer", "minimum": 1, "maximum": 3600, "default": 300,
+                  "description": "Stop everything after this many seconds."}
+MCP_TOOLS = [
+    {"name": "measure", "title": "Find the most expensive lines",
+     "description": "Runs a program as it is now, uncommitted edits included, and lists the lines "
+                    "that use the most CPU time or memory. For Python, JavaScript, TypeScript, Go "
+                    "and Rust.",
+     "inputSchema": {
+         "type": "object", "required": ["command"], "additionalProperties": False,
+         "properties": {
+             "command": COMMAND_SCHEMA, "directory": DIRECTORY_SCHEMA,
+             "memory": {"type": "boolean", "default": False,
+                        "description": "Measure memory instead. Python only, and much slower."},
+             "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10,
+                       "description": "How many lines to list."},
+             "timeout_seconds": TIMEOUT_SCHEMA}}},
+    {"name": "compare", "title": "Check whether a change really helped",
+     "description": "Runs a program as it is now and as it was in a commit, taking turns, and says "
+                    "whether it got cheaper, whether the difference is more than noise, and whether "
+                    "it still prints the same. Use it after an edit, before committing.",
+     "inputSchema": {
+         "type": "object", "required": ["command"], "additionalProperties": False,
+         "properties": {
+             "command": COMMAND_SCHEMA, "directory": DIRECTORY_SCHEMA,
+             "commit": {"type": "string", "default": "HEAD",
+                        "description": "The commit to compare with."},
+             "runs": {"type": "integer", "minimum": 3, "maximum": 50, "default": 5,
+                      "description": "Runs of each version. More runs can tell smaller differences."},
+             "timeout_seconds": TIMEOUT_SCHEMA}}},
+    {"name": "history", "title": "Find the commit that made it slow",
+     "description": "Runs a program at each of the last commits, says which commit and line made it "
+                    "most expensive, and writes a heatmap that the user can open in a browser.",
+     "inputSchema": {
+         "type": "object", "required": ["command"], "additionalProperties": False,
+         "properties": {
+             "command": COMMAND_SCHEMA, "directory": DIRECTORY_SCHEMA,
+             "commits": {"type": "integer", "minimum": 2, "maximum": VERSIONS_KEPT, "default": 10,
+                         "description": "How many commits to go back."},
+             "use_current_script": {
+                 "type": "boolean", "default": False,
+                 "description": "Run today's copy of the script on every commit. Use it for a "
+                                "benchmark that old commits do not have."},
+             "timeout_seconds": TIMEOUT_SCHEMA}}},
+]
+for mcp_tool in MCP_TOOLS:
+    # The program can do anything, so clients should ask before running it.
+    mcp_tool["annotations"] = {"readOnlyHint": False, "destructiveHint": True,
+                               "idempotentHint": False, "openWorldHint": True}
+
+
+class McpError(Exception):
+    def __init__(self, code, message, data=None):
+        super().__init__(message)
+        self.code = code
+        self.data = data
+
+
+class ToolProblem(Exception):
+    """Something the agent can read and act on, such as a program that does not run."""
+
+
+class McpServer:
+    """Lets coding agents use git burn, through JSON messages on standard input and output.
+
+    Clients from before July 2026 start with `initialize`. Newer ones do not, and name the
+    protocol version in every request. This answers both.
+    """
+
+    def __init__(self):
+        self.output = sys.stdout
+        self.output_lock = threading.Lock()
+        self.one_at_a_time = threading.Lock()  # two measurements at once would disturb each other
+        self.calls = {}  # request id: Event that is set to cancel it
+        self.threads = []
+
+    def serve(self):
+        # Nothing else may reach the client, not even a stray print.
+        sys.stdout = sys.stderr
+        try:
+            for line in sys.stdin.buffer:
+                if line.strip():
+                    self.read_message(line)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            for cancelled in list(self.calls.values()):
+                cancelled.set()
+            for thread in self.threads:
+                thread.join()
+
+    def read_message(self, line):
+        try:
+            message = json.loads(line)
+        except ValueError:
+            self.send({"id": None, "error": {"code": -32700, "message": "This is not JSON"}})
+            return
+        if not isinstance(message, dict) or not isinstance(message.get("method"), str):
+            if isinstance(message, dict) and ("result" in message or "error" in message):
+                return  # an answer, but this server never asks anything
+            self.send({"id": None, "error": {"code": -32600, "message": "This is not a request"}})
+            return
+        parameters = message.get("params") or {}
+        if "id" not in message:
+            if message["method"] == "notifications/cancelled" and isinstance(parameters, dict):
+                cancelled = self.calls.get(parameters.get("requestId"))
+                if cancelled is not None:
+                    cancelled.set()
+            return
+        request_id = message["id"]
+        try:
+            if not isinstance(parameters, dict) or not isinstance(request_id, (str, int)):
+                raise McpError(-32600, "This is not a valid request")
+            is_modern = self.check_version(parameters)
+            if message["method"] == "tools/call":
+                self.start_call(request_id, parameters, is_modern)
+                return
+            result = self.answer(message["method"], parameters, is_modern)
+        except McpError as error:
+            self.send_error(request_id, error)
+            return
+        self.send_result(request_id, result, is_modern)
+
+    def check_version(self, parameters):
+        details = parameters.get("_meta") or {}
+        version = details.get("io.modelcontextprotocol/protocolVersion")
+        if version is None:
+            return False
+        if version not in MCP_VERSIONS:
+            raise McpError(-32022, "Unsupported protocol version",
+                           {"supported": MCP_VERSIONS, "requested": version})
+        return True
+
+    def answer(self, method, parameters, is_modern):
+        if method == "initialize":
+            requested = parameters.get("protocolVersion")
+            older_versions = MCP_VERSIONS[1:]
+            version = requested if requested in older_versions else older_versions[0]
+            return {"protocolVersion": version, "capabilities": {"tools": {}},
+                    "serverInfo": MCP_SERVER_INFO, "instructions": MCP_INSTRUCTIONS}
+        if method == "server/discover":
+            return {"supportedVersions": MCP_VERSIONS, "capabilities": {"tools": {}},
+                    "instructions": MCP_INSTRUCTIONS, "ttlMs": 3_600_000, "cacheScope": "public"}
+        if method == "tools/list":
+            result = {"tools": MCP_TOOLS}
+            if is_modern:
+                result.update({"ttlMs": 3_600_000, "cacheScope": "public"})
+            return result
+        if method == "ping":
+            return {}
+        raise McpError(-32601, f"Unknown method: {method}")
+
+    def start_call(self, request_id, parameters, is_modern):
+        tool = None
+        for candidate in MCP_TOOLS:
+            if candidate["name"] == parameters.get("name"):
+                tool = candidate
+        if tool is None:
+            raise McpError(-32602, f"Unknown tool: {parameters.get('name')}")
+        if request_id in self.calls:
+            raise McpError(-32600, "This id is already in use")
+        arguments = check_tool_arguments(tool, parameters.get("arguments") or {})
+        details = parameters.get("_meta") or {}
+        cancelled = threading.Event()
+        self.calls[request_id] = cancelled
+        call = ToolCall(self, tool["name"], arguments, details.get("progressToken"), cancelled)
+        thread = threading.Thread(target=self.finish_call, args=(request_id, call, is_modern))
+        self.threads = [other for other in self.threads if other.is_alive()] + [thread]
+        thread.start()
+
+    def finish_call(self, request_id, call, is_modern):
+        is_error = False
+        try:
+            while not self.one_at_a_time.acquire(timeout=0.1):
+                if call.cancelled.is_set():
+                    return
+            try:
+                text = call.run()
+            finally:
+                self.one_at_a_time.release()
+        except ToolProblem as problem:
+            text, is_error = str(problem), True
+        except Exception as error:  # the server must go on, and the agent should know
+            text, is_error = f"git burn itself failed: {type(error).__name__}: {error}", True
+        finally:
+            del self.calls[request_id]
+        if not call.cancelled.is_set():
+            result = {"content": [{"type": "text", "text": text}], "isError": is_error}
+            self.send_result(request_id, result, is_modern)
+
+    def send_result(self, request_id, result, is_modern):
+        if is_modern:
+            result = {**result, "resultType": "complete",
+                      "_meta": {"io.modelcontextprotocol/serverInfo": MCP_SERVER_INFO}}
+        self.send({"id": request_id, "result": result})
+
+    def send_error(self, request_id, error):
+        details = {"code": error.code, "message": str(error)}
+        if error.data is not None:
+            details["data"] = error.data
+        self.send({"id": request_id, "error": details})
+
+    def send(self, message):
+        text = json.dumps({"jsonrpc": "2.0", **message})
+        with self.output_lock:
+            try:
+                self.output.write(text + "\n")
+                self.output.flush()
+            except (BrokenPipeError, ValueError):
+                pass  # the client is gone, and the end of its input will stop this server
+
+
+def check_tool_arguments(tool, arguments):
+    """Checks what an agent sent, and fills in the defaults."""
+    if not isinstance(arguments, dict):
+        raise McpError(-32602, "arguments must be an object")
+    schema = tool["inputSchema"]
+    checked = {name: rule["default"] for name, rule in schema["properties"].items()
+               if "default" in rule}
+    types = {"string": str, "integer": int, "boolean": bool, "array": list}
+    for name, value in arguments.items():
+        rule = schema["properties"].get(name)
+        if rule is None:
+            raise McpError(-32602, f"Unknown argument: {name}")
+        is_wrong_type = not isinstance(value, types[rule["type"]])
+        if rule["type"] == "integer" and isinstance(value, bool):
+            is_wrong_type = True
+        if is_wrong_type:
+            raise McpError(-32602, f"{name} must be of type {rule['type']}")
+        if rule["type"] == "integer" and not rule["minimum"] <= value <= rule["maximum"]:
+            raise McpError(-32602, f"{name} must be between {rule['minimum']} and {rule['maximum']}")
+        if rule["type"] == "array" and not (value and all(isinstance(word, str) for word in value)):
+            raise McpError(-32602, f"{name} must be a list of words")
+        checked[name] = value
+    for name in schema["required"]:
+        if name not in checked:
+            raise McpError(-32602, f"{name} is missing")
+    return checked
+
+
+class ToolCall:
+    """One request from an agent. Each runs git burn's own commands in a separate process."""
+
+    def __init__(self, server, name, arguments, progress_token, cancelled):
+        self.server = server
+        self.name = name
+        self.arguments = arguments
+        self.progress_token = progress_token
+        self.cancelled = cancelled
+        self.started = time.monotonic()
+        self.folder = None
+
+    def run(self):
+        directory = self.arguments.get("directory") or os.getcwd()
+        if not os.path.isdir(directory):
+            raise ToolProblem(f"There is no folder {directory}")
+        if self.arguments["command"][0].startswith("-"):
+            raise ToolProblem("The command must start with a program or a file")
+        with tempfile.TemporaryDirectory(prefix="git-burn-") as folder:
+            self.folder = os.path.realpath(folder)
+            if self.name == "measure":
+                return self.measure(directory)
+            if self.name == "compare":
+                return self.compare(directory)
+            return self.history(directory)
+
+    def measure(self, directory):
+        memory_flag = ["--mem"] if self.arguments["memory"] else []
+        self.git_burn(["run", *memory_flag, "--scratch", self.folder, *self.arguments["command"]],
+                      directory)
+        result_path = os.path.join(self.folder, RESULT_FILE)
+        if not os.path.isfile(result_path):
+            raise ToolProblem("The program ended before it could be measured.")
+        with open(result_path) as source:
+            result = json.load(source)
+        total = format_cost(result["total"], result["unit"])
+        what = "held at the peak" if self.arguments["memory"] else "of CPU time"
+        rows = [f"{total} {what}. The most expensive lines:",
+                *line_report(result, self.arguments["limit"])]
+        if not self.arguments["memory"] and result["total"] < 0.3:
+            rows.append("This was a short run, so small lines are uncertain. Give it more work.")
+        return "\n".join(rows)
+
+    def compare(self, directory):
+        return self.git_burn(
+            ["compare", "--yes", f"--runs={self.arguments['runs']}",
+             f"--with={self.arguments['commit']}", *self.arguments["command"]], directory)
+
+    def history(self, directory):
+        # Not in the user's folder, as nobody asked for a new file there.
+        located = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                 cwd=directory, capture_output=True, encoding="utf-8")
+        if located.returncode != 0:
+            raise ToolProblem(f"{directory} is not in a git repo")
+        burn_folder = os.path.join(located.stdout.strip(), "burn")
+        os.makedirs(burn_folder, exist_ok=True)
+        keep_flag = ["--keep-script"] if self.arguments["use_current_script"] else []
+        return self.git_burn(
+            ["backfill", "--yes", *keep_flag, "-o", os.path.join(burn_folder, "heatmap.html"),
+             str(self.arguments["commits"]), *self.arguments["command"]], directory)
+
+    def git_burn(self, arguments, directory):
+        """Runs a git burn command and returns what it printed."""
+        printed_path = os.path.join(self.folder, "tool-printed.txt")
+        errors_path = os.path.join(self.folder, "tool-errors.txt")
+        environment = {**os.environ, "PWD": directory, "PYTHONIOENCODING": "utf-8"}
+        with open(printed_path, "wb") as printed, open(errors_path, "wb") as errors:
+            process = subprocess.Popen(
+                [sys.executable, os.path.realpath(__file__), *arguments], cwd=directory,
+                env=environment, stdin=subprocess.DEVNULL, stdout=printed, stderr=errors,
+                start_new_session=True)
+            try:
+                self.wait_for(process, printed_path)
+            finally:
+                stop_politely(process)
+        if self.cancelled.is_set():
+            raise ToolProblem("Cancelled")
+        printed_text = read_end(printed_path)
+        errors_text = read_end(errors_path)
+        if process.returncode != 0:
+            text = "\n".join(filter(None, [printed_text, errors_text]))
+            raise ToolProblem(f"It did not work (exit code {process.returncode}):\n{text}")
+        return printed_text.strip()
+
+    def wait_for(self, process, printed_path):
+        next_report = self.started + SECONDS_BETWEEN_REPORTS
+        while process.poll() is None:
+            if self.cancelled.wait(0.05):
+                return
+            now = time.monotonic()
+            limit = self.arguments["timeout_seconds"]
+            if now - self.started > limit:
+                raise ToolProblem(f"Stopped after {limit} seconds. Give the program less work, or "
+                                  "raise timeout_seconds.")
+            if now >= next_report:
+                next_report = now + SECONDS_BETWEEN_REPORTS
+                self.report_progress(now - self.started, printed_path)
+
+    def report_progress(self, seconds, printed_path):
+        if self.progress_token is None:
+            return
+        message = f"{seconds:.0f} seconds"
+        if self.name != "measure":
+            message = last_line(read_end(printed_path)) or message
+        self.server.send({"method": "notifications/progress", "params": {
+            "progressToken": self.progress_token, "progress": round(seconds, 1),
+            "message": message}})
+
+
+def stop_politely(process):
+    """Lets git burn stop the program and remove its temporary copies before it goes."""
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=SECONDS_TO_CLEAN_UP)
+        except subprocess.TimeoutExpired:
+            pass
+    try:
+        os.killpg(process.pid, signal.SIGKILL)  # whatever the program left running
+    except (ProcessLookupError, PermissionError):
+        pass
+    process.wait()
+
+
+def read_end(path):
+    """The end of a file, as a program may print far more than an agent can read."""
+    with open(path, "rb") as source:
+        source.seek(0, os.SEEK_END)
+        source.seek(max(0, source.tell() - 6000))
+        return source.read().decode("utf-8", "replace").strip()
 
 
 MAP_PAGE = r'''<!DOCTYPE html>
@@ -2997,6 +3706,10 @@ def main():
         command_top(arguments[1:])
     elif arguments[0] == "backfill":
         command_backfill(arguments[1:])
+    elif arguments[0] == "compare":
+        command_compare(arguments[1:])
+    elif arguments[0] == "mcp":
+        McpServer().serve()
     elif arguments[0] == "map":
         command_map(arguments[1:])
     else:

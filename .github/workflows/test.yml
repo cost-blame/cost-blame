@@ -13,7 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, python: "3.9" }
+          - { os: ubuntu-24.04, python: "3.9" }
           - { os: ubuntu-latest, python: "3.13" }
           - { os: macos-latest, python: "3.11" }
           - { os: macos-latest, python: "3.13" }
@@ -36,3 +36,29 @@ jobs:
       - run: cargo --version
       - run: python3 -m unittest -v
       - run: ./demo.sh
+
+  install:
+    # As people will get it: with a Python of its own, next to a project with other packages.
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install with pipx
+        run: |
+          pipx install .
+          cd "$(mktemp -d)" && git init -q
+          python3 -m venv .venv && .venv/bin/pip install -q six
+          echo 'import six; print(sum(n * n for n in range(3_000_000)))' > app.py
+          git burn --version
+          git burn run app.py
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | git burn mcp | grep -q measure
+          pipx uninstall git-burn
+      - name: Install with the script
+        run: |
+          GIT_BURN_URL="file://$PWD/git-burn" sh install.sh
+          "$HOME/.local/bin/git-burn" --version

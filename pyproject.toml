@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "git-burn"
+version = "0.1.0"
+description = "git blame, but for what each line costs to run"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+keywords = ["git", "profiler", "performance", "heatmap", "flamegraph", "mcp", "cost"]
+classifiers = [
+  "Environment :: Console",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Topic :: Software Development :: Version Control :: Git",
+  "Topic :: System :: Benchmark",
+]
+
+[project.urls]
+Homepage = "https://github.com/hemenduroy/git-burn"
+Changelog = "https://github.com/hemenduroy/git-burn/blob/main/CHANGELOG.md"
+
+# The whole tool is one script, so there is no package to import.
+[tool.setuptools]
+script-files = ["git-burn"]
+py-modules = []

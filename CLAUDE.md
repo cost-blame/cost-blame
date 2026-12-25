@@ -6,6 +6,8 @@ across commits. One Python file (`git-burn`), standard library only.
 - Test: `python3 -m unittest -v`. Demo: `./demo.sh`.
 - After changing how anything is measured: `python3 accuracy/check.py`, on a quiet computer.
 - Keep the code explicit: descriptive names, intermediate variables, plain if/else.
+- Change the version in `git-burn`, `pyproject.toml` and `CHANGELOG.md` together.
+- `git burn mcp` may only write protocol messages to standard output.
 - Never show a cost the tool did not measure. Label estimates as estimates.
 - Never write into the user's working tree except the HTML they asked for.
   Measurements belong in the git directory, under `burn/`.

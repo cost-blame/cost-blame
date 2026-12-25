@@ -1,6 +1,8 @@
 """Run with: python3 -m unittest -v"""
+import glob
 import json
 import os
+import re
 import signal
 import shutil
 import subprocess
@@ -190,6 +192,11 @@ class GitBurnTest(RepoTest):
         costs = [row["cpu"][0] for row in self.map_data("work.py")["rows"]]
         self.assertEqual(len(costs), 3)
         self.assertGreater(costs[2], 0)
+
+    def test_versions_match(self):
+        with open(os.path.join(os.path.dirname(TOOL), "pyproject.toml")) as source:
+            version = re.search(r'^version = "(.*)"', source.read(), re.MULTILINE)[1]
+        self.assertEqual(self.burn("--version").stdout, f"git burn {version}\n")
 
 
 class BackfillTest(RepoTest):
@@ -764,6 +771,194 @@ class SafetyTest(RepoTest):
         self.assertEqual(self.seen(), ["one", "two", "one-again", "edited"])
         self.assertIn("src/main.rs", self.profile("cpu")["files"])
         self.assertFalse(os.path.exists(os.path.join(self.folder.name, "Cargo.lock")))
+
+
+SLOW_SHOP = (
+    "seen = []\n"
+    "for n in range(60_000):\n"
+    "    if n % 3000 not in seen:\n"
+    "        seen.append(n % 3000)\n"
+    "print(len(seen))\n")
+FAST_SHOP = SLOW_SHOP.replace("[]", "set()").replace("append", "add")
+
+
+class CompareTest(RepoTest):
+    def compare(self, *arguments):
+        return self.burn("compare", "--yes", "--runs=3", *arguments)
+
+    def test_a_real_improvement(self):
+        self.write("shop.py", SLOW_SHOP)
+        self.write("shop.py", FAST_SHOP, commit=False)
+        result = self.compare("python", "shop.py")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("CHEAPER", result.stdout)
+        self.assertIn("exactly the same", result.stdout)
+        self.assertIn("shop.py:3", result.stdout)
+        worktrees = self.shell("git", "worktree", "list").stdout.strip().split("\n")
+        self.assertEqual(len(worktrees), 1)
+        result = self.compare("--with", "HEAD", "nothing.py")
+        self.assertIn("no such script", result.stderr)
+
+    def test_a_change_that_does_nothing_and_one_that_is_wrong(self):
+        self.write("shop.py", SLOW_SHOP)
+        self.write("shop.py", SLOW_SHOP + "# a comment\n", commit=False)
+        self.assertIn("NO CLEAR DIFFERENCE", self.compare("shop.py").stdout)
+        self.write("shop.py", FAST_SHOP.replace("3000", "2000"), commit=False)
+        self.assertIn("WARNING: they print different things", self.compare("shop.py").stdout)
+
+    def test_a_new_benchmark_runs_on_the_old_code(self):
+        self.write("shop.py", SLOW_SHOP)
+        self.write("shop.py", FAST_SHOP, commit=False)
+        self.write("bench.py", "import shop\n", commit=False)
+        result = self.compare("bench.py")
+        self.assertIn("CHEAPER", result.stdout, result.stderr)
+        self.assertIn("both used today's copy", result.stdout)
+
+    def test_nothing_to_compare(self):
+        self.write("shop.py", SLOW_SHOP)
+        self.assertIn("the same as in HEAD", self.compare("shop.py").stderr)
+        self.write("shop.py", FAST_SHOP, commit=False)
+        self.assertIn("no such commit", self.compare("--with=--output=x", "shop.py").stderr)
+
+    def test_uses_the_projects_own_python(self):
+        environment = os.path.join(self.folder.name, ".venv")
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", environment], check=True)
+        packages = glob.glob(os.path.join(environment, "lib", "python*", "site-packages"))[0]
+        with open(os.path.join(packages, "only_here.py"), "w") as output:
+            output.write("n = 300_000\n")
+        self.write("app.py", "import only_here\nfor n in range(only_here.n): n * n\n")
+        for command in (["app.py"], ["python", "app.py"]):
+            result = self.burn("run", *command)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.burn("backfill", "1", "--yes", "python3", "app.py")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class McpTest(RepoTest):
+    MODERN = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+              "io.modelcontextprotocol/clientCapabilities": {}}
+
+    def setUp(self):
+        super().setUp()
+        self.server = subprocess.Popen(
+            [sys.executable, TOOL, "mcp"], cwd=self.folder.name, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(self.stop)
+
+    def stop(self):
+        self.server.stdin.close()  # how a client says goodbye
+        self.assertEqual(self.server.wait(timeout=30), 0)
+        self.assertEqual(self.server.stdout.read(), "")
+        self.server.stdout.close()
+        self.server.stderr.close()
+
+    def send(self, message):
+        self.server.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+        self.server.stdin.flush()
+
+    def receive(self):
+        message = json.loads(self.server.stdout.readline())
+        self.assertEqual(message["jsonrpc"], "2.0")
+        return message
+
+    def ask(self, method, parameters=None, request_id=1):
+        self.send({"id": request_id, "method": method, "params": parameters or {}})
+        answer = self.receive()
+        self.assertEqual(answer["id"], request_id)
+        return answer
+
+    def call(self, tool, **arguments):
+        return self.ask("tools/call", {"name": tool, "arguments": arguments})["result"]
+
+    def test_older_clients_start_with_initialize(self):
+        for requested, expected in (("2025-06-18", "2025-06-18"), ("1999-01-01", "2025-11-25")):
+            answer = self.ask("initialize", {
+                "protocolVersion": requested, "capabilities": {}, "clientInfo": {}})["result"]
+            self.assertEqual(answer["protocolVersion"], expected)
+            self.assertIn("compare", answer["instructions"])
+        self.send({"method": "notifications/initialized"})
+        self.assertEqual(self.ask("ping")["result"], {})
+        tools = self.ask("tools/list")["result"]["tools"]
+        self.assertEqual([tool["name"] for tool in tools], ["measure", "compare", "history"])
+
+    def test_newer_clients_name_the_version_every_time(self):
+        found = self.ask("server/discover", {"_meta": self.MODERN})["result"]
+        self.assertIn("2026-07-28", found["supportedVersions"])
+        for method in ("server/discover", "tools/list"):
+            result = self.ask(method, {"_meta": self.MODERN})["result"]
+            self.assertEqual(result["resultType"], "complete")
+            self.assertEqual(result["cacheScope"], "public")
+            self.assertGreater(result["ttlMs"], 0)
+        wrong = {**self.MODERN, "io.modelcontextprotocol/protocolVersion": "1900-01-01"}
+        error = self.ask("tools/list", {"_meta": wrong})["error"]
+        self.assertEqual((error["code"], error["data"]["requested"]), (-32022, "1900-01-01"))
+
+    def test_bad_requests_get_an_error_and_the_server_goes_on(self):
+        self.server.stdin.write("not json\n[]\n")
+        self.assertEqual(self.ask_codes(2), [-32700, -32600])
+        cases = [("nothing", {}, -32601),
+                 ("tools/call", {"name": "nothing"}, -32602),
+                 ("tools/call", {"name": "measure"}, -32602),
+                 ("tools/call", {"name": "measure", "arguments": {"command": "app.py"}}, -32602),
+                 ("tools/call", {"name": "measure", "arguments": {"command": []}}, -32602),
+                 ("tools/call", {"name": "compare", "arguments": {
+                     "command": ["app.py"], "runs": 1}}, -32602)]
+        for method, parameters, code in cases:
+            self.assertEqual(self.ask(method, parameters)["error"]["code"], code, parameters)
+        result = self.call("measure", command=["missing.py"])
+        self.assertTrue(result["isError"])
+        self.assertIn("no such script", result["content"][0]["text"])
+        result = self.call("measure", command=["npm", "start"])
+        self.assertIn("cannot measure `npm`", result["content"][0]["text"])
+
+    def ask_codes(self, count):
+        self.server.stdin.flush()
+        return [self.receive()["error"]["code"] for _ in range(count)]
+
+    def test_an_agent_finds_the_line_fixes_it_and_checks(self):
+        self.write("shop.py", FAST_SHOP)
+        self.write("shop.py", SLOW_SHOP)
+        result = self.call("measure", command=["python", "shop.py"])
+        self.assertFalse(result["isError"], result)
+        first_line = result["content"][0]["text"].split("\n")[1]
+        self.assertIn("shop.py:3", first_line)
+        result = self.call("history", command=["shop.py"], commits=2)
+        self.assertIn("mostly shop.py:3", result["content"][0]["text"])
+        self.write("shop.py", FAST_SHOP, commit=False)
+        result = self.call("compare", command=["shop.py"], runs=3)
+        self.assertIn("CHEAPER", result["content"][0]["text"])
+        status = self.shell("git", "status", "--porcelain").stdout
+        self.assertEqual(status, " M shop.py\n")
+
+    def test_progress_timeout_and_cancelling_stop_the_program(self):
+        heartbeat = os.path.join(self.folder.name, "heartbeat")
+        self.write("app.py", (
+            "import time\n"
+            "while True:\n"
+            f"    open({heartbeat!r}, 'a').write('.')\n"
+            "    time.sleep(0.05)\n"))
+        result = self.call("measure", command=["app.py"], timeout_seconds=1)
+        self.assertIn("Stopped after 1 seconds", result["content"][0]["text"])
+        self.assert_stopped(heartbeat)
+        self.send({"id": 7, "method": "tools/call", "params": {
+            "name": "history", "arguments": {"command": ["app.py"]},
+            "_meta": {"progressToken": "p"}}})
+        progress = self.receive()
+        self.assertEqual(progress["method"], "notifications/progress")
+        self.assertEqual(progress["params"]["progressToken"], "p")
+        self.assertTrue(os.path.exists(heartbeat))
+        self.send({"method": "notifications/cancelled", "params": {"requestId": 7}})
+        self.assertEqual(self.ask("ping", request_id=8)["result"], {})
+        # The next call waits for the cancelled one to clean up, and nothing answers that one.
+        self.call("measure", command=["missing.py"])
+        self.assert_stopped(heartbeat)
+        worktrees = self.shell("git", "worktree", "list").stdout.strip().split("\n")
+        self.assertEqual(len(worktrees), 1)
+
+    def assert_stopped(self, heartbeat):
+        os.remove(heartbeat)
+        time.sleep(0.4)
+        self.assertFalse(os.path.exists(heartbeat), "the program is still running")
 
 
 if __name__ == "__main__":

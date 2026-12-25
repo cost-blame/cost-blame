@@ -17,21 +17,60 @@ commits, measures every line, and shows you.
 Lines of code go down, commits go by, and the ★ marks the most expensive line. Above, one
 commit added a slow search. Two commits later, a tiny fix removed it.
 
-## Try it in a minute
+## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/hemenduroy/git-burn/main/git-burn -o git-burn
-chmod +x git-burn && sudo mv git-burn /usr/local/bin/
+curl -fsSL https://raw.githubusercontent.com/hemenduroy/git-burn/main/install.sh | sh
 ```
 
-It is a single file you can read first. It needs Python 3.9 or later and git, on macOS or Linux.
-Then, in any repo:
+Or with a Python tool manager: `pipx install git+https://github.com/hemenduroy/git-burn`, or
+`uv tool install git+https://github.com/hemenduroy/git-burn`.
+
+It is one file with no dependencies. It needs git and Python 3.9 or later, on macOS or Linux, also
+if your project is in another language. Then, in any repo:
 
 ```sh
-git burn backfill 10 app.py
+git burn backfill 10 app.py     # which commit made it slow? draws the heatmap
+git burn run app.py             # which lines are slow right now?
+git burn compare app.py         # did my edit really help?
 ```
 
-That measures the last 10 commits and writes the heatmap, as one HTML file that works offline.
+## Give it to your coding agent
+
+Agents like to say "this should be faster now". With git burn they can measure it first, and prove
+it after. It has an MCP server built in:
+
+```sh
+claude mcp add --scope user git-burn -- git-burn mcp     # Claude Code
+codex mcp add git-burn -- git-burn mcp                   # Codex
+```
+
+<details>
+<summary>Cursor, VS Code, Claude Desktop and others</summary>
+
+Add this to the app's MCP settings. VS Code calls the outer key `servers`. If the app cannot find
+`git-burn`, give the full path, which `which git-burn` prints.
+
+```json
+{ "mcpServers": { "git-burn": { "command": "git-burn", "args": ["mcp"] } } }
+```
+</details>
+
+Then ask: *"report.py feels slow. Make it cheaper to run without changing what it prints."*
+This is what Claude Code did with a small test program:
+
+1. **measure**: one line took 80% of the time. It scanned a whole list once for every row.
+2. It sorted the lists once and used a binary search instead.
+3. **compare**: ran the old and the new version 10 times each, taking turns.
+
+```
+CHEAPER: 81% less, 358 ms -> 67 ms of CPU time. True in every one of the runs.
+Both print exactly the same.
+```
+
+If the runs overlap, it says `NO CLEAR DIFFERENCE`, and if the output changed, it warns. The third
+tool, **history**, finds the commit that made something slow. All three run your program for real,
+so agents should ask you first.
 
 ## Use the command you already use
 
@@ -48,12 +87,15 @@ That measures the last 10 commits and writes the heatmap, as one HTML file that 
 Look at the Rust one. The needless copy costs 410 ms, and the lone `}` below it costs another
 228 ms, because that is where Rust frees it again. A list of slow functions does not show you that.
 
+`run` and `compare` take the same commands. Python programs use your project's own `.venv`.
+
 Nothing to add to your code. Time spent inside a library counts toward **your line that called it**,
 because that is the line you can change.
 
 ## What you get
 
 - **A heatmap of lines and commits.** See when a line became expensive, and who changed it.
+- **Compare.** Know whether an edit helped, or whether it was noise.
 - **Replay.** Watch the heat move through your history.
 - **Dollars.** Type in your monthly bill to see an estimate of what each line costs you.
 - **Focus.** Hide everything but the big ones.
@@ -61,10 +103,9 @@ because that is the line you can change.
 
 <p align="center"><img src="docs/full-file.png" alt="Heatmap of one file across four commits, in dollars" width="820"></p>
 
-Prefer the terminal? Measure what you have right now, including uncommitted edits:
+Prefer the terminal? Who wrote the expensive lines, and how much do they add up to?
 
 ```console
-$ git burn run app.py
 $ git burn app.py --hot
      656 ms  66%  47f9a2a Ben            12          if order["total"] > 60 and order["user"] not in vips:
      295 ms  29%  469dac4 Chloe          20          body = json.dumps(order, indent=2)
@@ -76,15 +117,15 @@ Chloe                   295 ms  29%  █████████
 
 ## Is it safe?
 
-**Backfill really runs your program**, once per commit, so anything it sends, deletes or charges
-happens each time. It shows you the command and asks first.
+**It really runs your program**: `backfill` once per commit, `compare` 10 times. Anything it sends,
+deletes or charges happens each time. Both show you the command and ask first.
 
 - Each commit runs in a temporary copy that is removed afterwards. Your files, branch and
   uncommitted work are not touched.
-- Nothing leaves your computer. No account, no telemetry, no AI.
+- Nothing leaves your computer. No account, no telemetry.
 - Measurements live in `.git/burn`, so they cannot be committed by accident.
 
-Only use it on repos you trust: it runs their old code, just like `git bisect run`.
+Only use backfill on repos you trust: it runs their old code, just like `git bisect run`.
 
 ## How accurate is it?
 
@@ -108,7 +149,7 @@ samples on macOS. Tight Python loops of very cheap lines are harder: there we ha
 Time that cannot be tied to a line is never spread over the others. It is shown as "Elsewhere".
 
 It measures CPU time, so waiting for a network, a database or a timer does not count. Each commit
-is measured once, so small differences are noise.
+is measured once, so small differences in the heatmap are noise. `compare` is made for those.
 
 ## How it works
 
