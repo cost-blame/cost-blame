@@ -1,0 +1,13 @@
+# git burn
+
+A git subcommand that shows what each line of code costs to run, as a heatmap
+across commits. One Python file (`git-burn`), standard library only.
+
+- Test: `python3 -m unittest -v`. Demo: `./demo.sh`.
+- After changing how anything is measured: `python3 accuracy/check.py`, on a quiet computer.
+- Keep the code explicit: descriptive names, intermediate variables, plain if/else.
+- Never show a cost the tool did not measure. Label estimates as estimates.
+- Never write into the user's working tree except the HTML they asked for.
+  Measurements belong in the git directory, under `burn/`.
+- After changing the page, check it at 390 px and about 1000 px wide.
+- `HANDOFF.md` is a private working note. Do not commit it.

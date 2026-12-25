@@ -1,0 +1,23 @@
+// Each line that does work is also timed by the program itself. See check.py.
+const crypto = require("crypto"), fs = require("fs"), clock = () => { const u = process.threadCpuUsage(); return (u.user + u.system) / 1000; };
+const rows = Array.from({ length: 60_000 }, (_, id) => ({ id, name: "n" + (id * 7919) % 50_021, tags: [id % 7, id % 11] })), text = JSON.stringify(rows), ids = rows.map(r => r.id);
+fs.writeFileSync(process.env.TRUTH + ".data", text); let out = 0; const truth = {}, time = (line, before) => { truth[line] = clock() - before; };
+let t = clock();
+for (let i = 0; i < 12; i++) out += JSON.stringify(rows).length;
+time(6, t); t = clock();
+for (let i = 0; i < 6; i++) out += JSON.parse(text).length;
+time(8, t); t = clock();
+for (let i = 0; i < 60; i++) out += crypto.createHash("sha256").update(text).digest()[0];
+time(10, t); t = clock();
+for (let i = 0; i < 4000; i++) out += ids.indexOf(59_999 - i);
+time(12, t); t = clock();
+for (let i = 0; i < 4; i++) out += [...rows].sort((a, b) => a.name < b.name ? -1 : 1).length;
+time(14, t); t = clock();
+for (let i = 0; i < 6; i++) out += new Map(rows.map(r => [r.name, r])).size;
+time(16, t); t = clock();
+for (let i = 0; i < 15; i++) out += (text.match(/"id":\d+9,/g) || []).length;
+time(18, t); t = clock();
+for (let i = 0; i < 80; i++) out += fs.readFileSync(process.env.TRUTH + ".data").length;
+time(20, t); t = clock();
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
+time(22, t); fs.writeFileSync(process.env.TRUTH, JSON.stringify(truth));

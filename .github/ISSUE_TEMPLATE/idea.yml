@@ -1,0 +1,8 @@
+name: Idea
+description: A language, a view, or anything else.
+labels: [idea]
+body:
+  - type: textarea
+    attributes:
+      label: What would you like to see, and what would you use it for?
+    validations: { required: true }

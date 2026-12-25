@@ -1,0 +1,15 @@
+name: Something else is broken
+description: A crash, a skipped commit that should work, or a problem with the page.
+labels: [bug]
+body:
+  - type: textarea
+    attributes:
+      label: What happened
+      description: The command, and everything it printed. Remove anything private.
+      render: text
+    validations: { required: true }
+  - type: input
+    attributes:
+      label: Versions
+      placeholder: git burn 0.1.0, Python 3.13, Node 24, macOS 26
+    validations: { required: true }

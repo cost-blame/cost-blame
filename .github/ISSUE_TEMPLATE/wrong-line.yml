@@ -1,0 +1,21 @@
+name: It blamed the wrong line
+description: The most important kind of bug. A small program that shows it helps most.
+title: "Wrong line: "
+labels: [accuracy]
+body:
+  - type: textarea
+    attributes:
+      label: Program
+      description: The smallest program that shows it, and the command you ran.
+      render: text
+    validations: { required: true }
+  - type: textarea
+    attributes:
+      label: What it showed, and what you expected
+      description: If you timed the lines yourself, include how.
+    validations: { required: true }
+  - type: input
+    attributes:
+      label: Versions
+      placeholder: git burn 0.1.0, Python 3.13, Node 24, macOS 26
+    validations: { required: true }

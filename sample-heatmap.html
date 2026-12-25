@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>git burn map</title>
+<style>
+:root{color-scheme:dark;--page:#0b0b0b;--surface:#141414;--ink:#efefef;--muted:#9c9c9c;--line:#303030}
+*{box-sizing:border-box}
+body{margin:0;padding:20px 16px 40px;background:var(--page);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:auto}
+h1{font-size:22px;margin:0 0 2px;overflow-wrap:anywhere}
+p{margin:0;color:var(--muted)}
+.controls{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;margin:16px 0 12px}
+.modes{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--surface)}
+button{font:inherit;color:var(--ink);background:none;border:0;padding:9px 14px;cursor:pointer}
+button[aria-pressed="true"]{background:var(--ink);color:var(--page)}
+label{display:inline-flex;gap:7px;align-items:center;min-height:40px}
+input[type="number"]{font:inherit;width:90px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--ink)}
+.scroll{overflow-x:auto;background:var(--surface);border:1px solid var(--line);border-radius:10px}
+table{border-collapse:separate;border-spacing:2px;font-variant-numeric:tabular-nums}
+th{font-size:12px;font-weight:600;padding:8px 6px;text-align:center;vertical-align:bottom;line-height:1.3;max-width:104px}
+th small{display:block;font-size:11px;font-weight:400;color:var(--muted)}
+th.code{text-align:left}
+td{height:26px;padding:0 6px;font-size:12px;white-space:nowrap}
+.number{color:var(--muted);text-align:right;min-width:32px}
+td.cell{min-width:76px;text-align:center;border-radius:4px}
+td.absent{background:repeating-linear-gradient(135deg,transparent 0 5px,#242424 5px 6px)}
+td.heaviest{font-weight:700;box-shadow:0 0 0 2px #fff,0 0 14px 3px #fde72588;position:relative}
+td.code{font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre}
+.code{position:sticky;left:0;z-index:1;box-shadow:0 0 0 2px var(--surface);background:var(--surface);max-width:430px;overflow:hidden;text-overflow:ellipsis}
+td.message{max-width:none;padding:12px;white-space:normal}
+tr.removed td.code{color:var(--muted);text-decoration:line-through}
+tfoot td{border-top:1px solid var(--line);height:34px;font-weight:600;text-align:center}
+tfoot tr.elsewhere td{height:28px;font-weight:400;color:var(--muted)}
+tfoot tr.elsewhere+tr td{border-top:0}
+tfoot td.code{font:600 12px system-ui,sans-serif;text-align:left}
+.legend{display:flex;flex-wrap:wrap;gap:6px 18px;margin-top:12px;font-size:13px;color:var(--muted)}
+.legend span{display:inline-flex;align-items:center;gap:6px}
+.ramp{width:90px;height:12px;border-radius:3px}
+[hidden]{display:none!important}
+#replay{border:1px solid var(--line);border-radius:8px;background:var(--surface)}
+#player{position:sticky;top:0;z-index:3;padding:10px 0;background:var(--page)}
+/* Text here is cut off instead of wrapping, so that the page does not jump between commits. */
+#player p{display:flex;gap:10px;align-items:baseline;margin-bottom:8px;white-space:nowrap;font-variant-numeric:tabular-nums}
+#player strong{color:var(--ink);font-size:17px}
+#shownName,#shownDetails{overflow:hidden;text-overflow:ellipsis}
+#shownDetails{flex:1 9 auto}
+.track{display:flex;gap:10px;align-items:center}
+#play{min-width:92px;border:1px solid var(--line);border-radius:8px;background:var(--surface)}
+.timeline{position:relative;flex:1;min-width:0;height:44px;border-radius:4px}
+.timeline:focus-within{outline:2px solid var(--ink);outline-offset:3px}
+#totals{display:flex;height:100%;align-items:flex-end}
+#totals i{flex:1;min-width:0;border-right:2px solid var(--page);border-radius:3px 3px 0 0;background:#4a4a4a}
+#totals i.shown{background:var(--ink)}
+/* The thumb is as wide as one commit, so clicking a commit's bar always picks that commit. */
+#position{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer;appearance:none;-webkit-appearance:none}
+#position::-webkit-slider-thumb{-webkit-appearance:none;width:var(--commit-width);height:44px}
+#position::-moz-range-thumb{width:var(--commit-width);height:44px;border:0}
+table.replay{width:100%}
+.replay .bar{width:100%;min-width:60px;padding:0}
+.replay .bar i{display:block;width:0;height:18px;border-radius:0 4px 4px 0}
+.replay td{transition:opacity var(--move) ease}
+.replay td.cell{transition:background-color var(--move) ease,box-shadow var(--move) ease}
+.replay .bar i{transition:width var(--move) ease,background-color var(--move) ease}
+.replay tr.missing td.number,.replay tr.missing td.code{color:#6e6e6e}
+#tip{position:fixed;z-index:4;max-width:280px;padding:9px 11px;border-radius:8px;background:var(--ink);color:var(--page);font-size:13px;pointer-events:none}
+@media (max-width:599px){.code{max-width:140px}td.code{font-size:11px}td.cell{min-width:66px}td{padding:0 4px}.replay .change{display:none}
+ .indent{font-size:.4em}
+ #player p{flex-wrap:wrap;gap:0 10px}#shownName{flex:0 0 100%}#shownDetails{flex:1 1 0}}
+@media (prefers-reduced-motion:reduce){.replay td,.replay td.cell,.replay .bar i{transition:none}}
+</style>
+<main>
+<h1 id="title"></h1><p id="summary"></p>
+<div class="controls">
+ <div class="modes"><button data-mode="cpu">CPU</button><button data-mode="mem">Memory</button><button data-mode="dollars">Dollars</button></div>
+ <label id="billBox">Monthly bill for <span id="billVersion"></span> $<input id="bill" type="number" min="0" inputmode="decimal"></label>
+ <label><input id="hot" type="checkbox"> Focus: big nodes only</label>
+ <button id="replay"></button>
+</div>
+<div id="player" hidden>
+ <p><strong id="shownName"></strong><span id="shownDetails"></span><span><strong id="shownTotal"></strong> <span id="shownChange"></span></span></p>
+ <div class="track"><button id="play"></button><div class="timeline"><div id="totals"></div><input id="position" type="range" min="0" step="1" aria-label="Commit shown"></div></div>
+</div>
+<div class="scroll"><table id="table"></table></div>
+<div class="legend"><span>Low <i class="ramp" id="ramp"></i> High</span><span>★ king node: the most expensive line in that commit</span><span>0: too small to measure</span><span>Striped: line not in that commit</span><span id="changeKey"></span></div>
+<p id="note" style="font-size:13px;margin-top:10px"></p>
+</main>
+<div id="tip" hidden></div>
+<script>
+const DATA = {"path": "shop.py", "bill": 400.0, "versions": [{"label": "56bfb46", "subject": "Load orders", "author": "Ana", "total": {"cpu": 0.027231629620309037, "mem": 36833656.0}}, {"label": "47f9a2a", "subject": "Find VIP customers", "author": "Ben", "total": {"cpu": 0.6556521906644582, "mem": 37079573.0}}, {"label": "469dac4", "subject": "Sign every order", "author": "Chloe", "total": {"cpu": 1.0169431144094907, "mem": 55315410.0}}, {"label": "229b192", "subject": "Use a set for VIPs", "author": "Ana", "total": {"cpu": 0.3854436599867548, "mem": 54605467.0}}], "rows": [{"code": "import hashlib", "owner": "Ana 56bfb46", "cpu": [0, 0, 0, 0], "mem": [0, 0, 0, 0], "number": 1}, {"code": "import json", "owner": "Ana 56bfb46", "cpu": [0, 0, 0, 0], "mem": [0, 0, 0, 0], "number": 2}, {"code": "", "owner": "Ana 56bfb46", "cpu": [0, 0, 0, 0], "mem": [0, 0, 0, 0], "number": 3}, {"code": "", "owner": "Ana 56bfb46", "cpu": [0, 0, 0, 0], "mem": [0, 0, 0, 0], "number": 4}, {"code": "def load_orders():", "owner": "Ana 56bfb46", "cpu": [0, 0, 0, 0], "mem": [160.0, 160.0, 160.0, 160.0], "number": 5}, {"code": "    return [{\"id\": n, \"user\": n % 4000, \"total\": n % 97} for n in range(150000)]", "owner": "Ana 56bfb46", "cpu": [0.020010629620309046, 0.01998463358940398, 0.019984600662251648, 0.02000554275055188], "mem": [36363784.0, 36609056.0, 38158080.0, 38158080.0], "number": 6}, {"code": "", "owner": "Ana 56bfb46", "cpu": [0, 0, 0, 0], "mem": [0, 0, 0, 0], "number": 7}, {"code": "", "owner": "Ana 56bfb46", "cpu": [0, 0, 0, 0], "mem": [0, 0, 0, 0], "number": 8}, {"code": "def find_vips(orders):", "owner": "Ben 47f9a2a", "cpu": [null, 0, 0, 0], "mem": [null, 160.0, 160.0, 160.0], "number": 9}, {"code": "    vips = []", "owner": "Ben 47f9a2a", "cpu": [null, 0, 0, null], "mem": [null, 0, 0, null], "number": null}, {"code": "    vips = set()", "owner": "Ana 229b192", "cpu": [null, null, null, 0], "mem": [null, null, null, 216.0], "number": 10}, {"code": "    for order in orders:", "owner": "Ben 47f9a2a", "cpu": [null, 0.001564041963490134, 0.0017485580217236122, 0.0014705982304135624], "mem": [null, 0, 0, 0], "number": 11}, {"code": "        if order[\"total\"] > 60 and order[\"user\"] not in vips:", "owner": "Ben 47f9a2a", "cpu": [null, 0.6336430893352641, 0.6315819916508014, 0.003527274701153766], "mem": [null, 0, 0, 0], "number": 12}, {"code": "            vips.append(order[\"user\"])", "owner": "Ben 47f9a2a", "cpu": [null, 0.00012951590143496841, 0.00011274341135998209, null], "mem": [null, 0, 32992.0, null], "number": null}, {"code": "            vips.add(order[\"user\"])", "owner": "Ana 229b192", "cpu": [null, null, null, 0], "mem": [null, null, null, 131072.0], "number": 13}, {"code": "    return vips", "owner": "Ben 47f9a2a", "cpu": [null, 1.1622254974262703e-06, 0, 0], "mem": [null, 0, 0, 0], "number": 14}, {"code": "", "owner": "Ben 47f9a2a", "cpu": [null, 0, 0, 0], "mem": [null, 0, 0, 0], "number": 15}, {"code": "", "owner": "Ben 47f9a2a", "cpu": [null, 0, 0, 0], "mem": [null, 0, 0, 0], "number": 16}, {"code": "def sign(orders):", "owner": "Chloe 469dac4", "cpu": [null, null, 0, 0], "mem": [null, null, 160.0, 160.0], "number": 17}, {"code": "    signatures = []", "owner": "Chloe 469dac4", "cpu": [null, null, 0, 0], "mem": [null, null, 0, 0], "number": 18}, {"code": "    for order in orders:", "owner": "Chloe 469dac4", "cpu": [null, null, 0.0030511929757753905, 0.0025493214525199783], "mem": [null, null, 48.0, 48.0], "number": 19}, {"code": "        body = json.dumps(order, indent=2)", "owner": "Chloe 469dac4", "cpu": [null, null, 0.2951465127904243, 0.2907107448860872], "mem": [null, null, 4305.0, 3080.0], "number": 20}, {"code": "        signatures.append(hashlib.sha256(body.encode()).hexdigest())", "owner": "Chloe 469dac4", "cpu": [null, null, 0.05747151489715509, 0.05688517796602854], "mem": [null, null, 16649119.0, 15842083.0], "number": 21}, {"code": "    return signatures", "owner": "Chloe 469dac4", "cpu": [null, null, 0, 0], "mem": [null, null, 0, 0], "number": 22}, {"code": "", "owner": "Chloe 469dac4", "cpu": [null, null, 0, 0], "mem": [null, null, 0, 0], "number": 23}, {"code": "", "owner": "Chloe 469dac4", "cpu": [null, null, 0, 0], "mem": [null, null, 0, 0], "number": 24}, {"code": "def main():", "owner": "Ana 56bfb46", "cpu": [0, 0, 0, 0], "mem": [160.0, 160.0, 160.0, 160.0], "number": 25}, {"code": "    orders = load_orders()", "owner": "Ana 56bfb46", "cpu": [0, 0, 0, 0], "mem": [0, 0, 0, 0], "number": 26}, {"code": "    print(len(orders), \"orders\")", "owner": "Ana 56bfb46", "cpu": [0, null, null, null], "mem": [0, null, null, null], "number": null}, {"code": "    vips = find_vips(orders)", "owner": "Ben 47f9a2a", "cpu": [null, 1.1622254974262703e-06, 0, 0], "mem": [null, 0, 0, 0], "number": 27}, {"code": "    print(len(orders), \"orders\", len(vips), \"vips\")", "owner": "Ben 47f9a2a", "cpu": [null, 8.486492031333302e-05, null, null], "mem": [null, 0, null, null], "number": null}, {"code": "    signatures = sign(orders)", "owner": "Chloe 469dac4", "cpu": [null, null, 0, 0], "mem": [null, null, 0, 0], "number": 28}, {"code": "    print(len(orders), \"orders\", len(vips), \"vips\", len(signatures), \"signed\")", "owner": "Chloe 469dac4", "cpu": [null, null, 0, 0], "mem": [null, null, 0, 0], "number": 29}, {"code": "", "owner": "Ana 56bfb46", "cpu": [0, 0, 0, 0], "mem": [0, 0, 0, 0], "number": 30}, {"code": "", "owner": "Ana 56bfb46", "cpu": [0, 0, 0, 0], "mem": [0, 0, 0, 0], "number": 31}, {"code": "main()", "owner": "Ana 56bfb46", "cpu": [0, 0.00024372050355752096, 0, 0], "mem": [0, 0, 0, 0], "number": 32}]};
+const RAMP = ["#2d0f45","#46216a","#443983","#3b528b","#31688e","#28788e","#21918c","#22a884","#35b779","#6ccd5a","#a5db36","#d2e21b","#fde725"];
+const ELSEWHERE = "Not on a line of this file: other files, starting up, or work the language does by itself, such as clearing memory.";
+const byId = (id) => document.getElementById(id);
+const versions = DATA.versions, last = versions.length - 1, base = Math.max(0, last - 1);
+let mode = versions.some((v) => "cpu" in v.total) ? "cpu" : "mem";
+byId("bill").value = DATA.bill ?? "";
+byId("title").textContent = DATA.path;
+
+// Commits often share a subject, such as "Update app.py". Then the id tells them apart.
+function nameOf(version) {
+  const isShared = versions.filter((v) => v.subject === version.subject).length > 1;
+  return isShared ? `"${version.subject}" (${version.label})` : `"${version.subject}"`;
+}
+byId("billVersion").textContent = nameOf(versions[base]);
+
+let replaying = false;     // the replay is open
+let playing = false;       // and moving by itself
+let shownVersion = 0;      // the commit the replay is showing
+let replayVersions = [];   // the commits measured in this mode
+let showVersion = null;    // updates the replay to shownVersion
+let nextStep = null;       // timer
+
+function format(value) {
+  if (mode === "dollars") return "$" + value.toLocaleString("en-US", {minimumFractionDigits: value < 10 ? 2 : 0, maximumFractionDigits: value < 10 ? 2 : 0});
+  if (mode === "mem") return value >= 1048576 ? (value / 1048576).toFixed(1) + " MB" : Math.round(value / 1024) + " KB";
+  return value >= 1 ? value.toFixed(2) + " s" : Math.round(value * 1000) + " ms";
+}
+function mix(from, to, amount) {
+  const part = (hex, at) => parseInt(hex.slice(at, at + 2), 16);
+  return "rgb(" + [1, 3, 5].map((at) => Math.round(part(from, at) + (part(to, at) - part(from, at)) * amount)).join(",") + ")";
+}
+function inkOn(color) {
+  const rgb = color.startsWith("#") ? [1, 3, 5].map((at) => parseInt(color.slice(at, at + 2), 16)) : color.match(/\d+/g).map(Number);
+  const [r, g, b] = rgb.map((c) => (c / 255) <= 0.04045 ? c / 255 / 12.92 : ((c / 255 + 0.055) / 1.055) ** 2.4);
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.18 ? "#0b0b0b" : "#ffffff";
+}
+function paint(cell, color) { cell.style.background = color; cell.style.color = inkOn(color); }
+function add(parent, tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  parent.append(node);
+  return node;
+}
+function addCode(tr, code) {
+  const cell = add(tr, "td", "code");
+  const text = code.trimStart();
+  add(cell, "span", "indent", code.slice(0, code.length - text.length)); // narrower on small screens
+  cell.append(text);
+  cell.title = code.trim();
+}
+function draw() {
+  const kind = mode === "mem" ? "mem" : "cpu";
+  const bill = Number(byId("bill").value);
+  const baseTotal = versions[base].total.cpu;
+  const rate = mode === "dollars" ? (baseTotal && bill > 0 ? bill / baseTotal : null) : 1;
+  document.querySelectorAll("[data-mode]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.mode === mode));
+  byId("billBox").style.display = mode === "dollars" ? "" : "none";
+  const table = byId("table");
+  table.replaceChildren();
+  table.className = "";
+  byId("player").hidden = true;
+  byId("replay").hidden = true;
+  replayVersions = [];
+  byId("summary").textContent = "";
+  byId("note").textContent = "";
+  if (rate === null) { add(add(table, "tr"), "td", "code message", baseTotal ? "Enter a monthly bill to see dollars." : `CPU was not measured for ${versions[base].label}.`); return; }
+
+  if (!versions.some((v) => kind in v.total)) {
+    add(add(table, "tr"), "td", "code message", kind === "mem" ? "Memory was not measured. Run it again with --mem." : "CPU was not measured.");
+    return;
+  }
+
+  const totals = versions.map((v) => kind in v.total ? v.total[kind] * rate : null);
+  const costs = DATA.rows.map((row) => row[kind].map((c) => c === null ? null : c * rate));
+  const highest = Math.max(1e-9, ...costs.flat().filter((c) => c !== null));
+  const heaviest = versions.map((_, at) => Math.max(...costs.map((c) => c[at] ?? 0)));
+  const compared = last > 0 && totals[last] !== null && totals[last - 1] !== null;
+  const changes = costs.map((c) => (c[last] ?? 0) - (c[last - 1] ?? 0));
+  const biggestChange = Math.max(1e-9, ...changes.map(Math.abs));
+  const threshold = compared ? 0.05 * Math.max(totals[last], totals[last - 1]) : Infinity;
+
+  const isHot = (rowCosts) => rowCosts.some((c, at) => c !== null && c >= 0.05 * totals[at] && c > 0);
+  const colorOf = (cost) => RAMP[Math.round(Math.sqrt(cost / highest) * (RAMP.length - 1))]; // square root keeps small costs distinguishable from zero
+
+  byId("ramp").style.background = `linear-gradient(90deg, ${RAMP.join(",")})`;
+  byId("changeKey").textContent = last > 0 ? `▲ red costs more, ▼ blue costs less than the commit before` : "";
+  byId("note").textContent = mode === "dollars"
+    ? `Estimate: assumes your bill follows CPU time, and traffic stays the same as when ${nameOf(versions[base])} cost $${bill}.`
+    : mode === "mem" ? "Memory each line was holding at the highest point seen." : "CPU time for one run. Small differences between runs are noise.";
+
+  replayVersions = versions.map((_, at) => at).filter((at) => totals[at] !== null);
+  byId("replay").hidden = replayVersions.length < 2;
+  if (replaying && replayVersions.length > 1) {
+    drawReplay(table, {costs, totals, heaviest, highest, isHot, colorOf});
+    return;
+  }
+
+  const head = add(add(table, "thead"), "tr");
+  add(head, "th", "number", "");
+  add(head, "th", "code", "Line of code");
+  versions.forEach((v) => add(add(head, "th", "", v.subject), "small", "", [v.author, v.label].filter(Boolean).join(" · ")));
+  if (last > 0) add(add(head, "th", "", "Change"), "small", "", "latest commit");
+
+  const body = add(table, "tbody");
+  DATA.rows.forEach((row, rowIndex) => {
+    const rowCosts = costs[rowIndex];
+    if (byId("hot").checked && !isHot(rowCosts)) return;
+    const tr = add(body, "tr", row.number === null ? "removed" : "");
+    add(tr, "td", "number", row.number ?? "–");
+    addCode(tr, row.code);
+    rowCosts.forEach((cost, at) => {
+      if (totals[at] === null) { add(tr, "td", "cell", "–").title = "Not measured for this commit"; return; }
+      if (cost === null) { add(tr, "td", "cell absent"); return; }
+      const cell = add(tr, "td", "cell");
+      const isHeaviest = cost > 0 && cost === heaviest[at];
+      cell.textContent = (isHeaviest ? "★ " : "") + (cost > 0 ? format(cost) : "0");
+      if (isHeaviest) cell.classList.add("heaviest");
+      paint(cell, colorOf(cost));
+      const percent = Math.round(cost / (totals[at] || 1) * 100);
+      cell.dataset.tip = `${format(cost)}, ${percent}% of ${nameOf(versions[at])}. Line by ${row.owner}.`;
+      cell.tabIndex = 0;
+    });
+    if (last > 0) {
+      const cell = add(tr, "td", "cell");
+      const change = changes[rowIndex];
+      if (compared && Math.abs(change) >= threshold) {
+        cell.textContent = (change > 0 ? "▲ " : "▼ ") + format(Math.abs(change));
+        const strength = 0.25 + 0.75 * Math.abs(change) / biggestChange;
+        paint(cell, mix("#383838", change > 0 ? "#dc3c3d" : "#257de0", strength));
+      }
+    }
+  });
+  const footer = add(table, "tfoot");
+  const elsewhere = totals.map((t, at) => t === null ? null : Math.max(0, t - costs.reduce((sum, c) => sum + (c[at] ?? 0), 0)));
+  if (elsewhere.some((cost, at) => cost > 0.05 * totals[at])) {
+    const tr = add(footer, "tr", "elsewhere");
+    add(tr, "td", "");
+    add(tr, "td", "code", "Elsewhere").title = ELSEWHERE;
+    elsewhere.forEach((cost) => {
+      const cell = add(tr, "td", "", cost === null ? "–" : format(cost).replace(/^0 (ms|KB)$/, "0"));
+      cell.dataset.tip = ELSEWHERE;
+      cell.tabIndex = 0;
+    });
+    if (last > 0) add(tr, "td", "");
+  }
+  const foot = add(footer, "tr");
+  add(foot, "td", "");
+  add(foot, "td", "code", "Whole run");
+  totals.forEach((t, at) => add(foot, "td", "", t === null ? "–" : format(t)));
+  if (last > 0) {
+    const change = compared ? totals[last] - totals[last - 1] : null;
+    add(foot, "td", "", change === null ? "–" : (change > 0 ? "▲ " : "▼ ") + format(Math.abs(change)));
+  }
+  if (compared) {
+    const percent = Math.round((totals[last] / totals[last - 1] - 1) * 100);
+    const word = percent > 0 ? "more" : "less";
+    byId("summary").textContent = Math.abs(percent) < 3 ? `${nameOf(versions[last])} costs about the same as ${nameOf(versions[last - 1])}.`
+      : `${nameOf(versions[last])} costs ${Math.abs(percent)}% ${word} than ${nameOf(versions[last - 1])}: ${format(totals[last - 1])} → ${format(totals[last])}${mode === "dollars" ? " a month" : ""}.`;
+  }
+}
+
+// One column of heat that changes from commit to commit. Only colors and bar lengths
+// move gradually. Numbers switch at once, so every number shown was measured.
+function drawReplay(table, {costs, totals, heaviest, highest, isHot, colorOf}) {
+  table.className = "replay";
+  byId("player").hidden = false;
+  if (!replayVersions.includes(shownVersion)) shownVersion = replayVersions[0];
+
+  const head = add(add(table, "thead"), "tr");
+  add(head, "th", "number", "");
+  add(head, "th", "code", "Line of code");
+  add(head, "th", "", "Cost");
+  add(head, "th", "bar", "");
+  add(add(head, "th", "change", "Change"), "small", "", "from the one before");
+  const body = add(table, "tbody");
+  const lines = [];
+  DATA.rows.forEach((row, rowIndex) => {
+    if (byId("hot").checked && !isHot(costs[rowIndex])) return;
+    const tr = add(body, "tr");
+    add(tr, "td", "number", row.number ?? "–");
+    addCode(tr, row.code);
+    const cell = add(tr, "td", "cell");
+    const bar = add(add(tr, "td", "bar"), "i");
+    const changeCell = add(tr, "td", "cell change");
+    lines.push({row, tr, cell, bar, changeCell, costs: costs[rowIndex]});
+  });
+
+  const highestTotal = Math.max(1e-9, ...replayVersions.map((at) => totals[at]));
+  byId("totals").replaceChildren();
+  const totalBars = replayVersions.map((at) => {
+    const bar = add(byId("totals"), "i");
+    bar.style.height = Math.max(6, totals[at] / highestTotal * 100) + "%";
+    return bar;
+  });
+  byId("position").max = replayVersions.length - 1;
+  byId("position").style.setProperty("--commit-width", 100 / replayVersions.length + "%");
+  table.style.setProperty("--move", Math.round(stepLength() * 0.45) + "ms");
+
+  showVersion = () => {
+    const at = shownVersion, position = replayVersions.indexOf(at);
+    const before = position > 0 ? replayVersions[position - 1] : null;
+    const version = versions[at];
+    tip.hidden = true;
+    byId("shownName").textContent = version.subject;
+    byId("shownDetails").textContent = [`${position + 1} of ${replayVersions.length}`, version.author, version.label].filter(Boolean).join(" · ");
+    byId("shownTotal").textContent = format(totals[at]) + (mode === "dollars" ? " a month" : "");
+    const totalChange = before === null ? 0 : totals[at] - totals[before];
+    byId("shownChange").textContent = totalChange === 0 ? "" : (totalChange > 0 ? "▲ " : "▼ ") + format(Math.abs(totalChange));
+    byId("shownChange").style.color = totalChange > 0 ? "#ff7b7b" : "#6aa9f5";
+    totalBars.forEach((bar, index) => bar.classList.toggle("shown", index === position));
+    byId("position").value = position;
+    byId("position").setAttribute("aria-valuetext", `${version.subject}, ${byId("shownTotal").textContent}`);
+
+    const threshold = before === null ? Infinity : 0.05 * Math.max(totals[at], totals[before]);
+    lines.forEach(({row, tr, cell, bar, changeCell, costs: lineCosts}) => {
+      const cost = lineCosts[at];
+      const isMissing = cost === null;
+      const isHeaviest = !isMissing && cost > 0 && cost === heaviest[at];
+      tr.classList.toggle("missing", isMissing);
+      cell.classList.toggle("absent", isMissing);
+      cell.classList.toggle("heaviest", isHeaviest);
+      if (isMissing) {
+        cell.textContent = "";
+        cell.style.background = "";
+        cell.removeAttribute("data-tip");
+        cell.removeAttribute("tabindex");
+      } else {
+        cell.textContent = (isHeaviest ? "★ " : "") + (cost > 0 ? format(cost) : "0");
+        paint(cell, colorOf(cost));
+        const percent = Math.round(cost / (totals[at] || 1) * 100);
+        cell.dataset.tip = `${format(cost)}, ${percent}% of ${nameOf(version)}. Line by ${row.owner}.`;
+        cell.tabIndex = 0;
+      }
+      bar.style.width = (cost ?? 0) / highest * 100 + "%";
+      bar.style.backgroundColor = colorOf(cost ?? 0);
+
+      const change = before === null ? 0 : (cost ?? 0) - (lineCosts[before] ?? 0);
+      const isBigChange = change !== 0 && Math.abs(change) >= threshold;
+      changeCell.textContent = isBigChange ? (change > 0 ? "▲ " : "▼ ") + format(Math.abs(change)) : "";
+      if (isBigChange) paint(changeCell, change > 0 ? "#dc3c3d" : "#257de0");
+      else changeCell.style.background = "";
+    });
+  };
+  showVersion();
+}
+function stepLength() {
+  // A long history plays faster, so that it still ends within about 20 seconds.
+  return Math.max(200, Math.min(1500, 20000 / replayVersions.length));
+}
+function setPlaying(value) {
+  playing = value;
+  clearTimeout(nextStep);
+  byId("play").textContent = playing ? "❚❚ Pause" : "▶ Play";
+  if (playing) nextStep = setTimeout(playNext, stepLength());
+}
+function playNext() {
+  const position = replayVersions.indexOf(shownVersion);
+  const lastPosition = replayVersions.length - 1;
+  if (byId("player").hidden || position >= lastPosition) { setPlaying(false); return; }
+  shownVersion = replayVersions[position + 1];
+  showVersion();
+  setPlaying(position + 1 < lastPosition);
+}
+function startFromFirst() {
+  shownVersion = replayVersions[0];
+  showVersion();
+  setPlaying(true);
+}
+function setReplaying(value) {
+  replaying = value;
+  byId("replay").textContent = replaying ? "Back to heatmap" : "▶ Replay";
+  setPlaying(false);
+  draw();
+  const scroller = document.querySelector(".scroll");
+  scroller.scrollLeft = replaying ? 0 : 1e6; // newest commit first on small screens
+  if (replaying) startFromFirst();
+}
+const tip = byId("tip");
+function showTip(event) {
+  const cell = event.target.closest?.("[data-tip]");
+  tip.hidden = !cell;
+  if (!cell) return;
+  tip.textContent = cell.dataset.tip;
+  const box = cell.getBoundingClientRect();
+  tip.style.left = Math.max(8, Math.min(box.left, innerWidth - tip.offsetWidth - 8)) + "px";
+  const below = box.bottom + 6;
+  tip.style.top = (below + tip.offsetHeight > innerHeight ? box.top - tip.offsetHeight - 6 : below) + "px";
+}
+document.addEventListener("pointerover", showTip);
+document.addEventListener("focusin", showTip);
+document.addEventListener("scroll", () => { tip.hidden = true; }, true);
+document.querySelectorAll("[data-mode]").forEach((b) => b.addEventListener("click", () => { mode = b.dataset.mode; draw(); }));
+byId("bill").addEventListener("input", draw);
+byId("hot").addEventListener("change", draw);
+byId("replay").addEventListener("click", () => setReplaying(!replaying));
+byId("play").addEventListener("click", () => {
+  const isAtEnd = shownVersion === replayVersions[replayVersions.length - 1];
+  if (playing) setPlaying(false);
+  else if (isAtEnd) startFromFirst();
+  else setPlaying(true);
+});
+byId("position").addEventListener("input", () => {
+  setPlaying(false);
+  shownVersion = replayVersions[Number(byId("position").value)];
+  showVersion();
+});
+setReplaying(false);
+</script>
+</html>

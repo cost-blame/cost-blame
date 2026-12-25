@@ -1,0 +1,3007 @@
+#!/usr/bin/env python3
+"""git burn: git blame, but for what each line costs to run.
+
+  git burn backfill 10 app.py [args]   measure the last 10 commits, draw the heatmap
+  git burn run app.py [args...]        measure CPU time while the script runs
+  git burn run --mem app.py [args...]  measure memory instead (Python only)
+  git burn run app.ts                  also: app.js, go run ., go test, cargo run
+  git burn app.py                      CPU per line, next to who wrote it
+  git burn app.py --mem                memory per line
+  git burn app.py --dollars --bill 400 split a $400 monthly bill across lines
+  git burn top [--mem | --dollars --bill 400]   leaderboard by author
+  git burn map app.py [--bill 400]     heatmap: lines down, versions across (HTML)
+"""
+import argparse
+import base64
+import bisect
+import ctypes
+import difflib
+import gzip
+import hashlib
+import json
+import os
+import re
+import resource
+import runpy
+import shlex
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tracemalloc
+import urllib.parse
+from collections import defaultdict
+
+VERSION = "0.1.0"
+SAMPLE_SECONDS = 0.005
+LINE_TIMING_NANOSECONDS = 500_000
+MOST_LINES_TIMED = 2000
+LONG_LINE_NANOSECONDS = 100_000
+MEMORY_CHECK_SECONDS = 0.01
+MEMORY_GROWTH_BEFORE_SNAPSHOT = 1.05
+MEMORY_STACK_DEPTH = 25
+MISSED_PEAK_SHARE = 0.8
+VERSIONS_KEPT = 100
+RESULT_FILE = "result.json"
+SECONDS_TO_STOP = 3
+SKIPPED_FOLDERS = {"site-packages", "dist-packages", ".venv", "venv", "node_modules", "vendor", ".git"}
+
+
+GIT_WITHOUT_HOOKS = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+
+
+def fail(message):
+    sys.exit(f"git burn: {message}")
+
+
+def git(*arguments, check=True):
+    # Reading a repo must not change it or run its hooks.
+    result = subprocess.run(
+        ["git", *GIT_WITHOUT_HOOKS, *arguments], capture_output=True, encoding="utf-8",
+        errors="replace", env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+    if check and result.returncode != 0:
+        fail(result.stderr.strip() or "git failed")
+    return result.stdout
+
+
+def repo_root():
+    return os.path.realpath(git("rev-parse", "--show-toplevel").strip())
+
+
+def profile_path(kind):
+    # Lives inside .git, so it can never be committed by accident. The common folder is
+    # shared by all worktrees, so results outlive the temporary ones backfill makes.
+    git_folder = os.path.abspath(git("rev-parse", "--git-common-dir").strip())
+    return os.path.join(git_folder, "burn", f"{kind}.json")
+
+
+def write_json(path, data):
+    # Replaces the file in one step, so Ctrl-C cannot leave half a file behind.
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    unfinished_path = f"{path}.{os.getpid()}.tmp"
+    with open(unfinished_path, "w") as output:
+        json.dump(data, output)
+    os.replace(unfinished_path, path)
+
+
+def printable(text):
+    """Keeps text from a commit from controlling the terminal."""
+    return "".join(character if character.isprintable() else "?" for character in text)
+
+
+def split_lines(text):
+    # Unlike splitlines(), only counts the line breaks that Python and git count.
+    lines = text.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def load_history(path=None):
+    path = path or profile_path("history")
+    if not os.path.isfile(path):
+        return []
+    with open(path) as source:
+        return json.load(source)
+
+
+def current_version(root):
+    """Describes the code being measured: a commit, or uncommitted edits on top of one."""
+    details = git("-C", root, "log", "-1", "--format=%H%x00%ct%x00%an%x00%s", check=False).strip()
+    if not details:
+        return {"commit": "", "dirty": True, "time": 0, "author": "", "subject": ""}
+    commit, commit_time, author, subject = details.split("\0")
+    changes = git("-C", root, "status", "--porcelain", "--untracked-files=no")
+    return {
+        "commit": commit,
+        "dirty": bool(changes.strip()),
+        "time": int(commit_time),
+        "author": author,
+        "subject": subject,
+    }
+
+
+def file_hash(path):
+    with open(path, "rb") as source:
+        return hashlib.sha256(source.read()).hexdigest()
+
+
+class RepoPaths:
+    """Turns a filename from a stack frame into a repo path, or None."""
+
+    def __init__(self, root, skipped_folders=SKIPPED_FOLDERS):
+        self.root = root
+        self.skipped_folders = skipped_folders
+        self.known = {}
+
+    def lookup(self, filename):
+        if filename not in self.known:
+            self.known[filename] = self._resolve(filename)
+        return self.known[filename]
+
+    def _resolve(self, filename):
+        if filename.startswith("<"):
+            return None
+        full_path = os.path.realpath(filename)
+        if full_path == os.path.realpath(__file__):
+            return None
+        if not full_path.startswith(self.root + os.sep):
+            return None
+        relative_path = os.path.relpath(full_path, self.root)
+        if self.skipped_folders & set(relative_path.split(os.sep)):
+            return None
+        return relative_path
+
+    def nearest_frame(self, frame):
+        """The given frame, or its closest caller, that runs code from the repo."""
+        while frame is not None and self.lookup(frame.f_code.co_filename) is None:
+            frame = frame.f_back
+        return frame
+
+
+def line_of(frame):
+    return (frame.f_code.co_filename, frame.f_lineno)
+
+
+def cpu_nanoseconds():
+    """CPU time this program has used."""
+    if sys.platform == "darwin":
+        return time.process_time_ns()
+    # While a profiling timer runs, Linux only updates process_time() every few milliseconds.
+    used = resource.getrusage(resource.RUSAGE_SELF)
+    return int((used.ru_utime + used.ru_stime) * 1e9)
+
+
+class LineTimer:
+    """Times each line of the repo's code for a moment, starting from a running frame.
+
+    Needed because Python only delivers signals at certain points, such as the end of a
+    loop. The line a sample lands on is often not the line that used the time.
+    """
+
+    def __init__(self, paths, when_finished):
+        self.paths = paths
+        self.active = False
+        self.overhead = 0.0
+        self.when_finished = lambda: None
+        self.overhead = statistics.median(self._measure_overhead() for _ in range(9))
+        self.when_finished = when_finished
+
+    def start(self, frame, wanted_nanoseconds):
+        self.active = True
+        self.first_line = line_of(frame)
+        # Unknown at first: this line is already under way, and switching timing on is slow.
+        self.current_line = None
+        self.lap_start = None  # timing ends here, so that it covers whole laps of a loop
+        self.wanted_nanoseconds = wanted_nanoseconds
+        self.was_line_reported = False
+        self.seconds_before_timing = 0.0  # CPU time the first line used until it ended
+        self.is_loop = False  # becomes true if the first line comes around again
+        self.nanoseconds = defaultdict(int)
+        self.visits = defaultdict(int)
+        self.lines_timed = 0
+        self.traced_frames = []
+        while frame is not None:
+            if self.paths.lookup(frame.f_code.co_filename) is not None:
+                frame.f_trace = self._on_line
+                self.traced_frames.append(frame)
+            frame = frame.f_back
+        self.already_counted = 0  # nanoseconds accounted for since cpu_checked
+        self.cpu_checked = cpu_nanoseconds()
+        self.started = self.paused = self.resumed = time.perf_counter_ns()
+        sys.settrace(self._on_call)
+
+    def _add_time(self, now):
+        if self.current_line is None:
+            return
+        # The time since the last line was timed, spent in this tool. When it is long, another
+        # program had the CPU, so most of it was not CPU time.
+        tool_time = min(self.resumed - self.paused, LONG_LINE_NANOSECONDS)
+        self.already_counted += tool_time
+        self.paused = now
+        spent = now - self.resumed
+        if spent > LONG_LINE_NANOSECONDS:
+            # It may have been waiting, for example on a network. Count only CPU time.
+            cpu_now = cpu_nanoseconds()
+            cpu_spent = cpu_now - self.cpu_checked - self.already_counted
+            spent = max(0, min(spent, cpu_spent))
+            self.cpu_checked = cpu_now
+            self.already_counted = 0
+        else:
+            self.already_counted += spent
+        self.nanoseconds[self.current_line] += spent
+        self.visits[self.current_line] += 1
+        self.lines_timed += 1
+
+    def _on_call(self, frame, _event, _argument):
+        self._add_time(time.perf_counter_ns())
+        is_repo_code = self.paths.lookup(frame.f_code.co_filename) is not None
+        if is_repo_code and line_of(frame) == self.first_line:
+            self.is_loop = True  # a function that is called again and again
+        self.resumed = time.perf_counter_ns()
+        return self._on_line if is_repo_code else None
+
+    def _on_line(self, frame, event, _argument):
+        now = time.perf_counter_ns()
+        if not self.active:
+            return None
+        self._add_time(now)
+        if event == "line":
+            line = line_of(frame)
+            is_first_report = not self.was_line_reported
+            self.was_line_reported = True
+            if is_first_report and line == self.first_line:
+                # Python 3.9 can report the line under way again, with its slow part already done.
+                return self._on_line
+            if line == self.first_line:
+                self.is_loop = True
+            if self.lap_start is None:
+                self.lap_start = line
+                self.started = self.paused = now
+                self.already_counted = 0
+                cpu_now = cpu_nanoseconds()
+                self.seconds_before_timing = (cpu_now - self.cpu_checked) / 1e9
+                self.cpu_checked = cpu_now
+            elif self.is_loop and line == self.lap_start:
+                if now - self.started >= self.wanted_nanoseconds:
+                    self.finish()
+                    return None
+            self.current_line = line
+        elif event == "return":
+            caller = self.paths.nearest_frame(frame.f_back)
+            if caller is not None:
+                self.current_line = line_of(caller)
+        if self.lines_timed >= MOST_LINES_TIMED:
+            self.finish()
+            return None
+        self.resumed = time.perf_counter_ns()
+        return self._on_line
+
+    def finish_early(self):
+        if sys.gettrace() == self._on_call:
+            self._add_time(time.perf_counter_ns())
+        self.finish()
+
+    def finish(self):
+        # Leaves it alone if the script has since installed a tracer of its own.
+        if sys.gettrace() == self._on_call:
+            sys.settrace(None)
+        self.active = False
+        for frame in self.traced_frames:
+            frame.f_trace = None
+        self.traced_frames = []
+        self.when_finished()
+
+    def seconds_by_line(self):
+        seconds = {}
+        for line, nanoseconds in self.nanoseconds.items():
+            own_nanoseconds = nanoseconds - self.visits[line] * self.overhead
+            seconds[line] = max(0.0, own_nanoseconds / 1e9)
+        return seconds
+
+    def _measure_overhead(self):
+        """Nanoseconds that timing itself adds to every line."""
+        code = "def work():\n for _ in range(300):\n  a = 1\n  a = 2\nwork()\n"
+        # Named as if it were in the repo, so that its lines get timed.
+        program = compile(code, os.path.join(self.paths.root, "timing check"), "exec")
+        exec(program, {})
+        started = time.perf_counter_ns()
+        exec(program, {})
+        normal_nanoseconds = time.perf_counter_ns() - started
+        self.start(sys._getframe(), LINE_TIMING_NANOSECONDS)
+        exec(program, {})
+        self.finish()
+        timed_nanoseconds = sum(self.nanoseconds.values())
+        return max(0.0, (timed_nanoseconds - normal_nanoseconds) / max(1, self.lines_timed))
+
+
+class CpuMeter:
+    """Samples the main thread. Library time is billed to the repo line that called it."""
+
+    unit = "seconds"
+    missed_peak = 0
+
+    def __init__(self, paths):
+        self.paths = paths
+        self.cost_by_line = defaultdict(float)
+        self.total = 0.0
+        self.sampled_seconds = 0.0
+        self.shares_by_first_line = {}  # how loops split their cost, by where a sample landed
+        self.line_timer = LineTimer(paths, self._split_between_lines)
+
+    def start(self):
+        self.last_cpu_time = cpu_nanoseconds() / 1e9
+        signal.signal(signal.SIGPROF, self._sample)
+        signal.setitimer(signal.ITIMER_PROF, SAMPLE_SECONDS, SAMPLE_SECONDS)
+
+    def _sample(self, _signal_number, frame):
+        if frame is None or frame.f_code.co_filename == __file__:
+            return  # interrupted this tool, so leave it to the next sample
+        if self.line_timer.active:
+            in_repo = self.paths.lookup(frame.f_code.co_filename) is not None
+            if not in_repo or sys.gettrace() != self.line_timer._on_call:
+                # Timing slows down every call a library makes, so do not stay in one.
+                self.line_timer.finish_early()
+            return
+        # Weight by elapsed CPU time: one long C call delivers only one signal.
+        now = cpu_nanoseconds() / 1e9
+        elapsed = now - self.last_cpu_time
+        self.last_cpu_time = now
+        self.total += elapsed
+        repo_frame = self.paths.nearest_frame(frame)
+        if repo_frame is None:
+            return
+        if sys.gettrace() is not None:
+            # A debugger or coverage tool is using the only tracer there is.
+            self._charge(line_of(repo_frame), elapsed)
+            return
+        self.sampled_seconds = elapsed
+        wanted_nanoseconds = LINE_TIMING_NANOSECONDS
+        if elapsed > 2 * SAMPLE_SECONDS:
+            # Something slow held up the signal. Look long enough to see it come around.
+            wanted_nanoseconds = int(3 * elapsed * 1e9)
+        self.line_timer.start(repo_frame, wanted_nanoseconds)
+
+    def _split_between_lines(self):
+        timer = self.line_timer
+        seconds_by_line = timer.seconds_by_line()
+        timed_seconds = sum(seconds_by_line.values())
+        self.sampled_seconds += timer.seconds_before_timing
+        self.total += timer.seconds_before_timing
+        for line, seconds in seconds_by_line.items():
+            self._charge(line, seconds)
+        if timer.is_loop and timed_seconds > 0:
+            shares = {line: seconds / timed_seconds for line, seconds in seconds_by_line.items()}
+            self.shares_by_first_line[timer.first_line] = shares
+        # At the end of a loop there is no next lap to time, so use the split seen earlier.
+        # Code that runs only once has none, so its cost goes to the line the sample landed on.
+        shares = self.shares_by_first_line.get(timer.first_line, {timer.first_line: 1.0})
+        for line, share in shares.items():
+            self._charge(line, self.sampled_seconds * share)
+        self.total += timed_seconds
+        if timer.lap_start is not None:
+            self.last_cpu_time = cpu_nanoseconds() / 1e9  # leaves out the time spent on timing
+
+    def _charge(self, line, seconds):
+        filename, line_number = line
+        path = self.paths.lookup(filename)
+        if path is not None and line_number is not None:
+            self.cost_by_line[(path, line_number)] += seconds
+
+    def stop(self):
+        signal.setitimer(signal.ITIMER_PROF, 0)
+        signal.signal(signal.SIGPROF, signal.SIG_IGN)
+        if self.line_timer.active:
+            self.line_timer.finish_early()
+
+
+class MemoryMeter:
+    """Records which repo lines were holding memory at the highest point seen."""
+
+    unit = "bytes"
+
+    def __init__(self, paths):
+        self.paths = paths
+        self.cost_by_line = defaultdict(float)
+        self.total = 0.0
+        self.highest_seen = 0
+        self.snapshot = None
+        self.missed_peak = 0  # the real peak, if it was too short to be caught
+        self.finished = threading.Event()
+
+    def start(self):
+        signal.signal(signal.SIGPROF, self._snapshot_if_higher)
+        tracemalloc.start(MEMORY_STACK_DEPTH)
+        self.thread = threading.Thread(target=self._watch, daemon=True)
+        self.thread.start()
+
+    def _watch(self):
+        # Only asks for a snapshot. The signal handler takes it on the main thread, which
+        # pauses the script. Otherwise the script could free the memory just before it.
+        while not self.finished.wait(MEMORY_CHECK_SECONDS):
+            if self._is_higher():
+                signal.pthread_kill(threading.main_thread().ident, signal.SIGPROF)
+
+    def _is_higher(self):
+        current_bytes, _peak = tracemalloc.get_traced_memory()
+        return current_bytes > self.highest_seen * MEMORY_GROWTH_BEFORE_SNAPSHOT
+
+    def _snapshot_if_higher(self, _signal_number=None, _frame=None):
+        if self._is_higher():
+            current_bytes, _peak = tracemalloc.get_traced_memory()
+            self.highest_seen = current_bytes
+            self.snapshot = None  # free the old one before taking another
+            self.snapshot = tracemalloc.take_snapshot()
+
+    def stop(self):
+        self.finished.set()
+        self.thread.join()
+        signal.signal(signal.SIGPROF, signal.SIG_IGN)
+        self._snapshot_if_higher()
+        _current, peak_bytes = tracemalloc.get_traced_memory()
+        if self.highest_seen < peak_bytes * MISSED_PEAK_SHARE:
+            self.missed_peak = peak_bytes
+        tracemalloc.stop()
+        for trace in self.snapshot.traces:
+            self.total += trace.size
+            for frame in reversed(trace.traceback):  # innermost call first
+                path = self.paths.lookup(frame.filename)
+                if path is not None:
+                    self.cost_by_line[(path, frame.lineno)] += trace.size
+                    break
+
+
+def command_run(arguments):
+    parser = argparse.ArgumentParser(prog="git burn run")
+    parser.add_argument("--mem", action="store_true", help="measure memory, not CPU")
+    parser.add_argument("-m", dest="module", action="store_true", help="run a module")
+    # Set by backfill: the user's own checkout, which this run must not load code from.
+    parser.add_argument("--backfill-from", help=argparse.SUPPRESS)
+    # Set by backfill: a temporary folder it removes afterwards, even if this run is killed.
+    parser.add_argument("--scratch", help=argparse.SUPPRESS)
+    # Set by backfill --keep-script: the script is not part of the commit being measured.
+    parser.add_argument("--hide-script", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("target")
+    parser.add_argument("target_arguments", nargs=argparse.REMAINDER)
+    options = parser.parse_args(arguments)
+
+    paths = RepoPaths(repo_root())
+    kind = "mem" if options.mem else "cpu"
+    # Looked up before the script runs, in case it changes the current folder.
+    destination = profile_path(kind)
+    history_path = profile_path("history")
+    language = language_of(options.target)
+    if language != "python" and not options.module:
+        run_other_language(language, options, paths, destination, history_path)
+    meter = MemoryMeter(paths) if options.mem else CpuMeter(paths)
+
+    script_path = None
+    if options.module:
+        sys.path[0] = os.getcwd()
+        sys.argv = [options.target, *options.target_arguments]
+    else:
+        script = os.path.realpath(options.target)
+        if not os.path.isfile(script):
+            fail(f"no such script: {options.target}")
+        script_path = paths.lookup(script)
+        sys.path[0] = os.path.dirname(script)
+        sys.argv = [script, *options.target_arguments]
+
+    # Read before the script runs, in case it edits files or commits.
+    version = current_version(paths.root)
+    if options.backfill_from:
+        # A fresh checkout can look edited, for example because of line-ending settings.
+        version["dirty"] = False
+
+    # Runs even if the script raises or calls sys.exit, which then carry on as normal.
+    succeeded = False
+    meter.start()
+    try:
+        if options.module:
+            runpy.run_module(options.target, run_name="__main__", alter_sys=True)
+        else:
+            runpy.run_path(script, run_name="__main__")
+        succeeded = True
+    except SystemExit as exit_request:
+        succeeded = exit_request.code in (None, 0)
+        raise
+    finally:
+        meter.stop()
+        if options.backfill_from and succeeded:
+            refuse_code_from(options.backfill_from)
+        # Backfill leaves out failed runs: half a run would look like a cheap commit.
+        if succeeded or not options.backfill_from:
+            if options.hide_script:
+                # Its line numbers are today's, so they must not be matched to old code.
+                meter.cost_by_line = {
+                    (path, line): cost for (path, line), cost in meter.cost_by_line.items()
+                    if path != script_path}
+                script_path = None
+            save_profile(meter, paths.root, destination, history_path, kind, version, script_path,
+                         options.scratch)
+
+
+JAVASCRIPT_ENDINGS = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
+# Flags of `go run` whose value is a separate word, so that it is not taken for the package.
+GO_FLAGS_WITH_VALUE = {
+    "-p", "-asmflags", "-buildmode", "-compiler", "-covermode", "-coverpkg", "-gccgoflags",
+    "-gcflags", "-installsuffix", "-ldflags", "-mod", "-modfile", "-pgo", "-pkgdir", "-tags"}
+GO_FLAGS_REFUSED = {"-C", "-exec", "-o", "-overlay", "-toolexec"}
+FEW_GO_SAMPLES = 20
+
+
+def language_of(target):
+    if target == "node" or target.endswith(JAVASCRIPT_ENDINGS):
+        return "node"
+    if target == "go" or target.endswith(".go"):
+        return "go"
+    if target == "cargo":
+        return "rust"
+    if os.path.isdir(target):
+        if os.path.isfile(os.path.join(target, "Cargo.toml")):
+            fail("for Rust, type what you would normally run, such as: git burn run cargo run")
+        if any(name.endswith(".go") for name in os.listdir(target)):
+            return "go"
+    return "python"
+
+
+NODE_FLAGS_WITH_VALUE = {
+    "-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions",
+    "--env-file", "--env-file-if-exists", "--input-type", "--title", "--test-reporter",
+    "--test-reporter-destination", "--test-name-pattern", "--test-skip-pattern"}
+
+
+def script_among(target, arguments):
+    """The script file in a command such as `node --flag app.js`, or None if there is none."""
+    language = language_of(target)
+    if language == "python" or target.endswith((*JAVASCRIPT_ENDINGS, ".go")):
+        return target
+    if language == "node":
+        endings = JAVASCRIPT_ENDINGS
+    elif language == "go" and arguments[:1] == ["run"]:
+        endings = (".go",)
+    else:
+        return None
+    is_value = False
+    for argument in arguments:
+        if is_value:
+            is_value = False
+            continue
+        is_value = language == "node" and argument in NODE_FLAGS_WITH_VALUE
+        if argument.endswith(endings) and not argument.startswith("-"):
+            return argument
+    return None
+
+
+class ProfileReader:
+    """Collects cost per line from the profiler of another language."""
+
+    unit = "seconds"
+    missed_peak = 0
+
+    def __init__(self, paths):
+        self.paths = paths
+        self.cost_by_line = defaultdict(float)
+        self.total = 0.0
+        self.source_files = set()  # every file whose code ran, wherever it is
+        self.checkout = None  # during backfill: the user's own files, which must not be run
+        self.scratch = None  # during backfill: a folder shared by all its runs
+
+    def charge(self, calls, seconds):
+        """Bills the innermost line of the repo. calls: [(filename, line)], innermost first."""
+        for filename, line_number in calls:
+            path = self.paths.lookup(filename)
+            if path is not None:
+                if line_number:
+                    self.cost_by_line[(path, line_number)] += seconds
+                return  # without a line number it stays unassigned, instead of blaming a caller
+
+
+def run_other_language(language, options, paths, destination, history_path):
+    if options.mem:
+        fail("--mem only works with Python for now")
+    if options.module:
+        fail("-m only works with Python")
+    version = current_version(paths.root)
+    if options.backfill_from:
+        version["dirty"] = False
+    script = script_among(options.target, options.target_arguments)
+    script_path = None
+    if script is not None:
+        if not os.path.isfile(script):
+            fail(f"no such script: {script}")
+        script_path = paths.lookup(os.path.realpath(script))
+    reader = ProfileReader(paths)
+    measure = {"node": measure_node, "go": measure_go, "rust": measure_rust}[language]
+    reader.checkout = options.backfill_from
+    reader.scratch = options.scratch
+    folder = os.path.realpath(tempfile.mkdtemp(prefix="git-burn-run-", dir=options.scratch))
+    try:
+        exit_code = measure(options.target, options.target_arguments, reader, folder)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    if options.backfill_from:
+        if exit_code != 0:
+            sys.exit(exit_code)
+        refuse_files_from(options.backfill_from, reader.source_files)
+    if options.hide_script:
+        reader.cost_by_line = {
+            (path, line): cost for (path, line), cost in reader.cost_by_line.items()
+            if path != script_path}
+        script_path = None
+    reader.total = max(reader.total, sum(reader.cost_by_line.values()))
+    save_profile(reader, paths.root, destination, history_path, "cpu", version, script_path,
+                 options.scratch)
+    sys.exit(exit_code)
+
+
+def run_program(command, environment=None):
+    """Runs the user's program as it normally would. Returns (exit code, CPU seconds)."""
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    try:
+        process = subprocess.Popen(command, env=environment)
+    except OSError as error:
+        fail(f"could not start {command[0]}: {error.strerror}")
+    previous_handlers = {}
+    for signal_number in (signal.SIGTERM, signal.SIGHUP):
+        # Passed on, so that the program ends first and the temporary files get removed.
+        if signal.getsignal(signal_number) != signal.SIG_IGN:
+            previous_handlers[signal_number] = signal.signal(
+                signal_number, lambda number, _frame: process.send_signal(number))
+    while True:
+        try:
+            exit_code = process.wait()
+            break
+        except KeyboardInterrupt:
+            pass  # Ctrl-C reaches the program too. Let it decide how to end.
+    for signal_number, handler in previous_handlers.items():
+        signal.signal(signal_number, handler)
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    cpu_seconds = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
+    if exit_code < 0:
+        exit_code = 128 - exit_code  # ended by a signal; shells report it this way
+    return exit_code, cpu_seconds
+
+
+def find_program(name, hint):
+    program = shutil.which(name)
+    if program is None:
+        fail(f"{name} is not installed, or not on your PATH. {hint}")
+    return program
+
+
+# ---- JavaScript and TypeScript ----
+#
+# Reads the log of V8, the engine inside Node. The simpler `node --cpu-prof` mixes up files:
+# when V8 merges a library function into yours, it reports the library's line numbers as yours.
+
+# How much CPU time each thread used. Without it, waiting looks the same as working.
+NODE_HOOK = """\
+const fs = require("node:fs"), path = require("node:path");
+const { threadId } = require("node:worker_threads");
+process.on("exit", () => {
+  if (!process.threadCpuUsage) return;
+  const usage = process.threadCpuUsage();
+  const file = path.join(__dirname, `cpu-${process.pid}-${threadId}.json`);
+  try { fs.writeFileSync(file, String(usage.user + usage.system)); } catch {}
+});
+"""
+# While a program is inside the system, V8's samples do not say whether it works or waits. The
+# function it called does. Each system names the ones that are easier to list.
+MAC_CALLS_THAT_WAIT = (
+    "__psynch_cvwait", "__psynch_mutexwait", "__ulock_wait", "__ulock_wait2", "kevent", "kevent64",
+    "poll", "__select", "__wait4", "__semwait_signal", "mach_msg2_trap", "mach_msg_trap",
+    "semaphore_wait_trap", "semaphore_timedwait_trap")
+LINUX_CALLS_THAT_WORK = (
+    "read", "pread64", "readv", "write", "pwrite64", "writev", "open64", "openat", "openat64",
+    "close", "statx", "fstat", "fstat64", "stat64", "lstat64", "access", "lseek64", "readlink",
+    "getdents64", "mmap64", "munmap", "madvise", "mprotect", "unlink", "rename", "mkdir", "rmdir",
+    "ftruncate64", "copy_file_range", "sendfile64")
+LINUX_CALL_INSTRUCTIONS = (b"\x0f\x05", b"\x01\x00\x00\xd4")  # x86-64 and ARM
+RUNNING, IN_SYSTEM, WAITING = "running", "in system", "waiting"
+
+
+class SystemLibrary:
+    """Tells what a thread was doing when a sample landed in the library that calls the system."""
+
+    def __init__(self, path, start, end):
+        self.start = start
+        self.end = end
+        self.code = b""
+        library = ctypes.CDLL(None)
+        names = MAC_CALLS_THAT_WAIT if sys.platform == "darwin" else LINUX_CALLS_THAT_WORK
+        self.calls = [ctypes.cast(getattr(library, name), ctypes.c_void_p).value
+                      for name in names if hasattr(library, name)]
+        if sys.platform != "darwin":
+            # macOS puts the library at one address in all programs. Linux does not.
+            own_start = None
+            with open("/proc/self/maps") as maps:
+                for line in maps:
+                    fields = line.split()
+                    if fields[-1] == path:
+                        own_start = int(fields[0].split("-")[0], 16) - int(fields[2], 16)
+                        break
+            self.calls = [call - own_start + start for call in self.calls if own_start is not None]
+            with open(path, "rb") as source:
+                self.code = source.read()
+
+    def activity_at(self, address):
+        if sys.platform == "darwin":
+            is_waiting = any(call <= address < call + 64 for call in self.calls)
+            return WAITING if is_waiting else IN_SYSTEM
+        offset = address - self.start
+        if not self.code[max(0, offset - 4):offset].endswith(LINUX_CALL_INSTRUCTIONS):
+            return RUNNING  # an ordinary function, such as memcpy
+        is_working = any(call <= address < call + 256 for call in self.calls)
+        return IN_SYSTEM if is_working else WAITING
+
+
+V8_WRITING_LOG = 9  # what V8 says it is doing while it writes the log git burn asked for
+V8_POSITION = re.compile(r"C(\d+)O(\d+)(?:I(\d+))?")
+V8_INLINED_CALL = re.compile(r"F(-?\d+)O(-?\d+)(?:I(\d+))?")
+V8_ESCAPE = re.compile(r"\\x([0-9A-Fa-f]{2})|\\u([0-9A-Fa-f]{4})|\\(.)")
+
+
+def measure_node(target, arguments, reader, folder):
+    if target != "node":
+        arguments = [target, *arguments]
+    hook_path = os.path.join(folder, "hook.cjs")
+    with open(hook_path, "w") as hook:
+        hook.write(NODE_HOOK)
+    node = find_program("node", "git burn needs it to run JavaScript.")
+    compiler_flags = []
+    for flag in ("--no-maglev", "--no-sparkplug"):  # older versions do not know both
+        if subprocess.run([node, flag, "--version"], capture_output=True).returncode == 0:
+            compiler_flags.append(flag)
+    command = [
+        node,
+        "--prof", "--log-source-code", "--prof-sampling-interval=1000",
+        # V8 does not say which lines the code of these two quick compilers came from.
+        *compiler_flags,
+        f"--logfile={os.path.join(folder, 'v8.log')}", "--require", hook_path, *arguments]
+    exit_code, reader.total = run_program(command)
+
+    logs_by_process = defaultdict(list)
+    for name in sorted(os.listdir(folder)):
+        match = re.fullmatch(r"isolate-?0x[0-9a-fA-F]+-(\d+)-v8\.log", name)
+        if match:
+            log = V8Log()
+            log.read(os.path.join(folder, name))
+            logs_by_process[match[1]].append(log)
+    if not logs_by_process and exit_code == 0:
+        fail("Node did not write a profile. This needs Node 18 or later.")
+    for process_id, logs in logs_by_process.items():
+        cpu_seconds = 0.0
+        threads_known = 0
+        for name in os.listdir(folder):
+            if name.startswith(f"cpu-{process_id}-"):
+                with open(os.path.join(folder, name)) as source:
+                    cpu_seconds += int(source.read()) / 1e6
+                threads_known += 1
+        if threads_known < len(logs):
+            cpu_seconds = None  # a thread was stopped before it could say how much it used
+        charge_v8_logs(logs, cpu_seconds, reader)
+    billed = sum(reader.cost_by_line.values())
+    if billed > reader.total:
+        # Those threads also waited for the CPU. The system knows what the program used.
+        for line in reader.cost_by_line:
+            reader.cost_by_line[line] *= reader.total / billed
+    return exit_code
+
+
+def charge_v8_logs(logs, cpu_seconds, reader):
+    """V8 samples by the clock, so this works out how much of that was CPU time."""
+    running = [tick for log in logs for tick in log.ticks if tick["activity"] == RUNNING]
+    in_system = [tick for log in logs for tick in log.ticks
+                 if tick["activity"] == IN_SYSTEM and tick["calls"]]
+    for log in logs:
+        reader.source_files.update(log.files)
+    running_seconds = sum(tick["elapsed"] for tick in running) / 1e6
+    in_system_seconds = sum(tick["elapsed"] for tick in in_system) / 1e6
+    running_share = 1.0
+    system_share = 0.0  # older Node cannot tell waiting from working, so leave it out
+    if cpu_seconds is not None:
+        if running_seconds > cpu_seconds:
+            # Other programs had the CPU for part of the time.
+            running_share = cpu_seconds / running_seconds
+        elif in_system:
+            system_share = min(1.0, (cpu_seconds - running_seconds) / in_system_seconds)
+    for tick in running:
+        seconds = tick["elapsed"] / 1e6 * running_share
+        if tick["state"] == V8_WRITING_LOG:
+            reader.total = max(0.0, reader.total - seconds)
+        else:
+            reader.charge(tick["calls"], seconds)
+    for tick in in_system:
+        reader.charge(tick["calls"], tick["elapsed"] / 1e6 * system_share)
+
+
+def unescape_v8(text):
+    def replace(match):
+        code = match[1] or match[2]
+        if code:
+            return chr(int(code, 16))
+        return "\n" if match[3] == "n" else match[3]
+    return V8_ESCAPE.sub(replace, text) if "\\" in text else text
+
+
+class V8Log:
+    """Turns the addresses in a V8 log into lines of source code."""
+
+    def __init__(self):
+        self.ticks = []
+        self.files = set()
+        self.scripts = {}
+        self.script_of_function = {}
+        self.system_libraries = []
+        # Compiled code by start address, kept sorted. V8 reuses and moves addresses, so each
+        # sample is looked up in the state the log had at that moment.
+        self.starts = []
+        self.compiled = []
+
+    def read(self, path):
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as source:
+            for line in source:
+                fields = line.rstrip("\n").split(",")
+                try:
+                    self._read_event(fields)
+                except (IndexError, ValueError):
+                    continue  # a line cut off when the program was stopped
+
+    def _read_event(self, fields):
+        event = fields[0]
+        if event == "tick":
+            self._read_tick(fields)
+        elif event == "code-creation":
+            function = fields[7] if len(fields) > 8 else None
+            is_bytecode = fields[-1] == "~"
+            self._add_code(int(fields[4], 16), int(fields[5]), function, is_bytecode)
+        elif event == "code-source-info":
+            code = self._find_code(int(fields[1], 16))
+            if code is not None:
+                code["script"] = int(fields[2])
+                code["positions"] = [
+                    (int(offset), int(position), int(inlined) if inlined else None)
+                    for offset, position, inlined in V8_POSITION.findall(fields[5])]
+                code["inlined_calls"] = [
+                    (int(function), int(position), int(parent) if parent else None)
+                    for function, position, parent in V8_INLINED_CALL.findall(fields[6])]
+                code["inlined_functions"] = re.findall(r"S(0x[0-9a-fA-F]+)", fields[7])
+                self.script_of_function[code["function"]] = code["script"]
+        elif event == "script-source":
+            name = unescape_v8(fields[2]).encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+            script = V8Script(name, unescape_v8(fields[3]))
+            self.scripts[int(fields[1])] = script
+            if script.filename is not None:
+                self.files.add(script.filename)
+        elif event == "code-move":
+            code = self._remove_code(int(fields[1], 16))
+            if code is not None:
+                size = code["end"] - code["start"]
+                start = int(fields[2], 16)
+                self._remove_overlaps(start, start + size)
+                code["start"], code["end"] = start, start + size
+                self._insert_code(code)
+        elif event == "sfi-move":
+            if fields[1] in self.script_of_function:
+                self.script_of_function[fields[2]] = self.script_of_function[fields[1]]
+        elif event == "shared-library":
+            path = unescape_v8(fields[1])
+            if re.search(r"/libsystem_kernel\.dylib$|/libc[.-][^/]*$", path):
+                self.system_libraries.append(
+                    SystemLibrary(path, int(fields[2], 16), int(fields[3], 16)))
+
+    def _add_code(self, start, size, function, is_bytecode):
+        end = start + max(size, 1)
+        self._remove_overlaps(start, end)
+        self._insert_code({
+            "start": start, "end": end, "function": function, "script": None,
+            "is_bytecode": is_bytecode,
+            "positions": [], "inlined_calls": [], "inlined_functions": []})
+
+    def _insert_code(self, code):
+        index = bisect.bisect_left(self.starts, code["start"])
+        self.starts.insert(index, code["start"])
+        self.compiled.insert(index, code)
+
+    def _remove_overlaps(self, start, end):
+        first = bisect.bisect_left(self.starts, start)
+        if first > 0 and self.compiled[first - 1]["end"] > start:
+            first -= 1
+        last = bisect.bisect_left(self.starts, end)
+        del self.starts[first:last]
+        del self.compiled[first:last]
+
+    def _remove_code(self, start):
+        index = bisect.bisect_left(self.starts, start)
+        if index == len(self.starts) or self.starts[index] != start:
+            return None
+        del self.starts[index]
+        return self.compiled.pop(index)
+
+    def _find_code(self, address):
+        index = bisect.bisect_right(self.starts, address) - 1
+        if index >= 0 and address < self.compiled[index]["end"]:
+            return self.compiled[index]
+        return None
+
+    def _read_tick(self, fields):
+        address = int(fields[1], 16)
+        calls = self._lines_at(address, is_innermost=True)
+        caller = address
+        for text in fields[6:]:
+            if text.startswith("o"):
+                continue  # "overflow": the stack was too deep to record all of it
+            is_relative = text[0] in "+-"
+            caller = caller + int(text, 16) if is_relative else int(text, 16)
+            calls += self._lines_at(caller, is_innermost=False)
+        state = int(fields[5])
+        activity = RUNNING
+        for library in self.system_libraries:
+            if library.start <= address < library.end and state != V8_WRITING_LOG:
+                activity = library.activity_at(address)
+        # A sample that is due during a system call arrives when the call ends, so the time
+        # since the previous sample belongs to that call.
+        time = int(fields[2])
+        elapsed = time - self.ticks[-1]["time"] if self.ticks else 0
+        self.ticks.append({
+            "time": time, "state": state, "calls": calls, "elapsed": max(elapsed, 1),
+            "activity": activity})
+
+    def _lines_at(self, address, is_innermost):
+        """[(filename, line)] at an address. More than one if functions were merged into it."""
+        code = self._find_code(address)
+        if code is None or code["script"] is None:
+            return []
+        # Compiled callers are recorded by where they continue, which is just after the call.
+        # Callers that V8 still interprets are recorded by the call itself.
+        is_exact = is_innermost or code["is_bytecode"]
+        offset = address - code["start"] - (0 if is_exact else 1)
+        found = None
+        for entry in code["positions"]:
+            if entry[0] > offset:
+                break
+            found = entry
+        if found is None:
+            call = self._line_in(code["script"], None)
+            return [call] if call is not None else []
+        _offset, position, inlined = found
+        calls = []
+        while inlined is not None and inlined < len(code["inlined_calls"]):
+            function, call_position, parent = code["inlined_calls"][inlined]
+            script = None
+            if 0 <= function < len(code["inlined_functions"]):
+                script = self.script_of_function.get(code["inlined_functions"][function])
+            calls.append(self._line_in(script, position))
+            if parent is not None and parent >= inlined:
+                break
+            position, inlined = call_position, parent
+        calls.append(self._line_in(code["script"], position))
+        return [call for call in calls if call is not None]
+
+    def _line_in(self, script_number, position):
+        script = self.scripts.get(script_number)
+        if script is None or script.filename is None:
+            return None
+        if position is None:
+            return (script.filename, None)
+        return script.locate(position)
+
+
+class V8Script:
+    def __init__(self, name, source):
+        self.filename = None
+        if name.startswith("file://"):
+            name = re.split("[?#]", name)[0]
+            self.filename = urllib.parse.unquote(name[len("file://"):])
+        elif name.startswith("/"):
+            self.filename = name
+        self.line_starts = [0] + [match.end() for match in re.finditer("\n", source)]
+        self.source_map = read_source_map(self.filename, source) if self.filename else None
+
+    def locate(self, position):
+        line = bisect.bisect_right(self.line_starts, position) - 1
+        if self.source_map is not None:
+            column = position - self.line_starts[line]
+            original = self.source_map.locate(line, column)
+            if original is not None:
+                return original
+        return (self.filename, line + 1)
+
+
+def read_source_map(filename, source):
+    """For JavaScript made from TypeScript: says which original line each part came from."""
+    marks = re.findall(r"^//[#@] sourceMappingURL=(\S+)\s*$", source[-5_000_000:], re.MULTILINE)
+    if not marks:
+        return None
+    try:
+        if marks[-1].startswith("data:"):
+            header, _comma, body = marks[-1].partition(",")
+            is_base64 = header.endswith(";base64")
+            text = base64.b64decode(body) if is_base64 else urllib.parse.unquote(body)
+            folder = os.path.dirname(filename)
+        else:
+            map_path = os.path.join(os.path.dirname(filename), urllib.parse.unquote(marks[-1]))
+            with open(map_path, encoding="utf-8") as map_file:
+                text = map_file.read()
+            folder = os.path.dirname(map_path)
+        return SourceMap(json.loads(text), folder)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+class SourceMap:
+    DIGITS = {character: value for value, character in enumerate(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")}
+
+    def __init__(self, data, folder):
+        self.files = []
+        for name in data["sources"]:
+            source_root = data.get("sourceRoot") or ""
+            if source_root and not source_root.endswith("/"):
+                source_root += "/"
+            name = source_root + (name or "")
+            if name.startswith("file://"):
+                name = name[len("file://"):]
+            self.files.append(os.path.normpath(os.path.join(folder, urllib.parse.unquote(name))))
+        self.lines = []  # for each generated line: [(column, file, original line)]
+        file_index = original_line = 0
+        for group in data["mappings"].split(";"):
+            column = 0
+            segments = []
+            for text in filter(None, group.split(",")):
+                numbers = self._decode(text)
+                column += numbers[0]
+                if len(numbers) >= 4:
+                    file_index += numbers[1]
+                    original_line += numbers[2]
+                    segments.append((column, file_index, original_line))
+            self.lines.append(sorted(segments))
+
+    def _decode(self, text):
+        numbers = []
+        value = shift = 0
+        for character in text:
+            digit = self.DIGITS[character]
+            value += (digit & 31) << shift
+            shift += 5
+            if digit < 32:
+                numbers.append(-(value >> 1) if value & 1 else value >> 1)
+                value = shift = 0
+        return numbers
+
+    def locate(self, line, column):
+        if line >= len(self.lines) or not self.lines[line]:
+            return None
+        segments = self.lines[line]
+        index = bisect.bisect_right([segment[0] for segment in segments], column) - 1
+        _column, file_index, original_line = segments[max(index, 0)]
+        filename = self.files[file_index]
+        return (filename, original_line + 1) if os.path.isfile(filename) else None
+
+
+# ---- Go ----
+#
+# Uses Go's own profiler. `go test` can switch it on. A normal program cannot, so main() is
+# wrapped in a temporary copy that only the compiler sees (`go build -overlay`).
+
+# Finds code, by also matching the strings and comments that must be left alone.
+GO_TOKEN = re.compile(
+    r"//[^\n]*|/\*.*?\*/|`[^`]*`|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'"
+    r"|(?P<package>\bpackage\s+main\b)"
+    r"|(?P<main>^func\s+main\s*\(\s*\))"
+    r"|(?P<exit>(?<![\w.])os\.Exit\()", re.DOTALL | re.MULTILINE)
+GO_IMPORTS = '; import (gitBurnOS "os"; gitBurnPprof "runtime/pprof"; gitBurnSync "sync")'
+GO_WRAPPER = """
+
+var gitBurnFinish gitBurnSync.Once
+var gitBurnOutput *gitBurnOS.File
+
+func gitBurnStop() {
+	gitBurnFinish.Do(func() {
+		gitBurnPprof.StopCPUProfile()
+		gitBurnOutput.Close()
+	})
+}
+
+func gitBurnExit(exit func(int), code int) {
+	gitBurnStop()
+	exit(code)
+}
+
+func main() {
+	output, err := gitBurnOS.Create(gitBurnOS.Getenv("GIT_BURN_PROFILE"))
+	if err != nil {
+		panic(err)
+	}
+	gitBurnOS.Unsetenv("GIT_BURN_PROFILE")
+	gitBurnOutput = output
+	if err := gitBurnPprof.StartCPUProfile(output); err != nil {
+		panic(err)
+	}
+	defer gitBurnStop()
+	gitBurnMain()
+}
+"""
+
+
+def measure_go(target, arguments, reader, folder):
+    go = find_program("go", "git burn needs it to build Go.")
+    if target != "go":
+        action = "run"
+        if not target.endswith(".go") and not os.path.isabs(target):
+            target = os.path.join(".", target)  # go takes a bare name for a standard package
+        arguments = [target, *arguments]
+    else:
+        action = arguments[0] if arguments else ""
+        arguments = arguments[1:]
+    profile = os.path.join(folder, "cpu.pprof")
+    program = os.path.join(folder, "program")
+    if action == "test":
+        refuse_uneven_benchmarks(arguments)
+        # With -trimpath the profile has no full paths, so nothing could be matched to a line.
+        kept = [flag for flag in arguments if flag not in ("-trimpath", "--trimpath")]
+        command = [go, "test", f"-cpuprofile={profile}", f"-o={program}",
+                   "-trimpath=false", *kept]
+        exit_code, _cpu_seconds = run_program(command)
+        cpu_seconds = 0.0  # also holds the time to compile, so it is of no use here
+    elif action == "run":
+        flags, package, program_arguments = split_go_run(arguments)
+        overlay = wrap_go_main(go, flags, package, folder, reader.checkout)
+        build = [go, "build", "-buildvcs=false", f"-overlay={overlay}", f"-o={program}",
+                 *flags, "-trimpath=false", *package]
+        if subprocess.run(build, stdout=sys.stderr).returncode != 0:
+            fail("go could not build it")
+        environment = {**os.environ, "GIT_BURN_PROFILE": profile}
+        exit_code, cpu_seconds = run_program([program, *program_arguments], environment)
+    else:
+        fail("for Go, use `go run` or `go test`, such as: git burn run go run .")
+
+    if not os.path.isfile(profile) or os.path.getsize(profile) == 0:
+        if exit_code != 0:
+            print("git burn: nothing was measured, because the program ended early",
+                  file=sys.stderr)
+            sys.exit(exit_code)
+        fail("the program ended without finishing its profile. It may have called os.Exit "
+             "or log.Fatal outside its main package.")
+    with open(profile, "rb") as source:
+        samples = read_pprof(source.read(), reader)
+    # Go leaves out what ran before main(), and on macOS drops samples of busy threads.
+    reader.total = max(reader.total, cpu_seconds)
+    if samples < FEW_GO_SAMPLES:
+        print(f"git burn: only {samples} sample(s), because Go takes 100 a second. Give the "
+              "program more work for a useful result.", file=sys.stderr)
+    return exit_code
+
+
+def refuse_uneven_benchmarks(arguments):
+    names = [argument.lstrip("-").split("=")[0].replace("test.", "", 1) for argument in arguments]
+    if "bench" not in names:
+        return
+    for index, name in enumerate(names):
+        if name == "benchtime":
+            _name, _equals, value = arguments[index].partition("=")
+            value = value or "".join(arguments[index + 1:index + 2])
+            if value.endswith("x"):
+                return
+    # By default Go repeats each benchmark for one second, so slow and fast code cost the same.
+    fail("add -benchtime=1000x (any fixed number), so that every version does the same work")
+
+
+def split_go_run(arguments):
+    """Splits what follows `go run` into (build flags, package or files, program arguments)."""
+    index = 0
+    while index < len(arguments) and arguments[index].startswith("-"):
+        flag = arguments[index].replace("--", "-", 1).split("=")[0]
+        if flag in GO_FLAGS_REFUSED:
+            fail(f"git burn does not work with go run {flag}")
+        has_separate_value = flag in GO_FLAGS_WITH_VALUE and "=" not in arguments[index]
+        index += 2 if has_separate_value else 1
+    end = index
+    while end < len(arguments) and arguments[end].endswith(".go"):
+        end += 1
+    end = max(end, index + 1)
+    if index >= len(arguments):
+        fail("which Go program? For the current folder: git burn run go run .")
+    return arguments[:index], arguments[index:end], arguments[end:]
+
+
+def wrap_go_main(go, flags, package, folder, checkout):
+    """Writes changed copies of the main package's files. Returns the overlay file for go."""
+    listing = subprocess.run([go, "list", "-json=Dir,Name,GoFiles,CgoFiles", *flags, *package],
+                             stdout=subprocess.PIPE, encoding="utf-8")
+    if listing.returncode != 0:
+        fail("go could not find that program")
+    try:
+        details = json.loads(listing.stdout)
+    except ValueError:
+        fail("that matches more than one Go package. Name just one")
+    if details.get("Name") != "main":
+        fail(f"{package[0]} is not a program: its package is not main")
+    if checkout:
+        refuse_files_from(checkout, [os.path.join(details["Dir"], "main.go")])
+    replacements = {}
+    wrapped = False
+    for name in [*(details.get("GoFiles") or []), *(details.get("CgoFiles") or [])]:
+        original_path = os.path.join(details["Dir"], name)
+        with open(original_path, encoding="utf-8", newline="") as source:
+            code = source.read()
+        changed, has_main = wrap_go_code(code)
+        if changed == code:
+            continue
+        wrapped = wrapped or has_main
+        copy_path = os.path.join(folder, f"{len(replacements)}_{name}")
+        with open(copy_path, "w", encoding="utf-8", newline="") as output:
+            output.write(changed)
+        replacements[original_path] = copy_path
+    if not wrapped:
+        fail("could not find func main()")
+    overlay_path = os.path.join(folder, "overlay.json")
+    write_json(overlay_path, {"Replace": replacements})
+    return overlay_path
+
+
+def wrap_go_code(code):
+    """Keeps every line where it was, so that line numbers stay right."""
+    has_main = any(match["main"] for match in GO_TOKEN.finditer(code))
+
+    def replace(match):
+        if match["package"] and has_main:
+            return match[0] + GO_IMPORTS
+        if match["main"]:
+            return "func gitBurnMain()"
+        if match["exit"]:
+            return "gitBurnExit(os.Exit, "
+        return match[0]
+    changed = GO_TOKEN.sub(replace, code)
+    return (changed + GO_WRAPPER if has_main else changed), has_main
+
+
+def read_pprof(data, reader):
+    """Reads a Go CPU profile. Returns how many samples it holds."""
+    strings, functions, locations, samples, sample_types = [], {}, {}, [], []
+    for field, value in protobuf_fields(gzip.decompress(data)):
+        if field == 1:
+            sample_types.append(dict(protobuf_fields(value)).get(2, 0))
+        elif field == 2:
+            samples.append(value)
+        elif field == 4:
+            number, lines = 0, []
+            for location_field, location_value in protobuf_fields(value):
+                if location_field == 1:
+                    number = location_value
+                elif location_field == 4:
+                    line = dict(protobuf_fields(location_value))
+                    lines.append((line.get(1, 0), line.get(2, 0)))
+            locations[number] = lines
+        elif field == 5:
+            function = dict(protobuf_fields(value))
+            functions[function.get(1, 0)] = function.get(4, 0)
+        elif field == 6:
+            strings.append(value.decode("utf-8", "replace"))
+    units = [strings[index] for index in sample_types]
+    time_index = units.index("nanoseconds")
+    count = 0
+    for sample in samples:
+        location_numbers, values = [], []
+        for field, value in protobuf_fields(sample):
+            if field in (1, 2):
+                numbers = protobuf_numbers(value) if isinstance(value, bytes) else [value]
+                (location_numbers if field == 1 else values).extend(numbers)
+        calls = []
+        for number in location_numbers:
+            for function_number, line_number in locations.get(number, []):
+                calls.append((strings[functions.get(function_number, 0)], line_number))
+        seconds = values[time_index] / 1e9
+        count += values[0]
+        reader.total += seconds
+        reader.charge(calls, seconds)
+    reader.source_files.update(strings[index] for index in functions.values())
+    return count
+
+
+def protobuf_number(data, position):
+    number = shift = 0
+    while True:
+        byte = data[position]
+        position += 1
+        number |= (byte & 127) << shift
+        shift += 7
+        if byte < 128:
+            return number, position
+
+
+def protobuf_numbers(data):
+    numbers = []
+    position = 0
+    while position < len(data):
+        number, position = protobuf_number(data, position)
+        numbers.append(number)
+    return numbers
+
+
+def protobuf_fields(data):
+    """Yields (field number, value). Values are numbers, or bytes for text and nested parts."""
+    position = 0
+    while position < len(data):
+        key, position = protobuf_number(data, position)
+        wire_type = key & 7
+        if wire_type == 0:
+            value, position = protobuf_number(data, position)
+        else:
+            length = {1: 8, 5: 4}.get(wire_type)
+            if length is None:
+                length, position = protobuf_number(data, position)
+            value = data[position:position + length]
+            position += length
+        yield key >> 3, value
+
+
+# ---- Rust ----
+#
+# Loads a small sampler into the finished program. Every millisecond it asks the system how
+# much CPU time each thread has used, and records where the threads that ran are.
+
+RUST_SAMPLER = r"""
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MOST_FRAMES 128
+#define MOST_THREADS 4096
+
+static int output = -1;
+static char text[8192];
+static int text_length;
+static pthread_t sampler;
+static volatile int stopping;
+static pid_t owner;
+
+/* Not stdio: a forked child would write its copy of the buffer when it exits. */
+static void flush_text(void) {
+  for (int done = 0; done < text_length;) {
+    ssize_t written = write(output, text + done, text_length - done);
+    if (written <= 0) break;
+    done += written;
+  }
+  text_length = 0;
+}
+
+static void add_text(const char *format, unsigned long long value) {
+  text_length += snprintf(text + text_length, sizeof text - text_length, format, value);
+}
+
+static void write_sample(uint64_t nanoseconds, const uintptr_t *frames, int count) {
+  add_text("%llu", nanoseconds);
+  for (int i = 0; i < count; i++) add_text(" %llx", frames[i]);
+  add_text("\n", 0);
+  if (text_length > 4096) flush_text();
+}
+
+static uint64_t own_cpu_time(void) {
+  struct timespec used;
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &used);
+  return used.tv_sec * 1000000000ULL + used.tv_nsec;
+}
+
+static uint64_t tool_time; /* CPU time that the sampler itself used */
+
+static void pause_between_samples(void) {
+  struct timespec pause = {0, 1000000};
+  nanosleep(&pause, NULL);
+}
+
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+
+static uint64_t load_address(void) {
+  for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+    const struct mach_header *image = _dyld_get_image_header(i);
+    if (image && image->filetype == MH_EXECUTE) return (uint64_t)image;
+  }
+  return 0;
+}
+
+static uintptr_t code_address(uint64_t value) { return value & 0x7fffffffffffULL; }
+
+/* The thread is paused here and may hold any lock, so this must not allocate or print. */
+static int stack_of(thread_act_t thread, uintptr_t *frames) {
+  int count = 0;
+  uint64_t frame;
+#if defined(__arm64__)
+  arm_thread_state64_t state;
+  mach_msg_type_number_t size = ARM_THREAD_STATE64_COUNT;
+  if (thread_get_state(thread, ARM_THREAD_STATE64, (thread_state_t)&state, &size)) return 0;
+  frames[count++] = code_address(arm_thread_state64_get_pc(state));
+  /* A small function may not have saved its caller yet, so the caller is only here. */
+  frames[count++] = code_address(arm_thread_state64_get_lr(state)) - 1;
+  frame = arm_thread_state64_get_fp(state);
+#else
+  x86_thread_state64_t state;
+  mach_msg_type_number_t size = x86_THREAD_STATE64_COUNT;
+  if (thread_get_state(thread, x86_THREAD_STATE64, (thread_state_t)&state, &size)) return 0;
+  frames[count++] = state.__rip;
+  frame = state.__rbp;
+#endif
+  while (count < MOST_FRAMES && frame != 0 && frame % 8 == 0) {
+    uint64_t saved[2];
+    mach_vm_size_t copied = 0;
+    if (mach_vm_read_overwrite(mach_task_self(), frame, sizeof saved,
+                               (mach_vm_address_t)saved, &copied)) break;
+    if (saved[1] == 0) break;
+    frames[count++] = code_address(saved[1]) - 1;
+    if (saved[0] <= frame) break;
+    frame = saved[0];
+  }
+  return count;
+}
+
+static uint64_t cpu_time_of(thread_act_t thread) {
+  thread_basic_info_data_t info;
+  mach_msg_type_number_t size = THREAD_BASIC_INFO_COUNT;
+  if (thread_info(thread, THREAD_BASIC_INFO, (thread_info_t)&info, &size)) return 0;
+  return (info.user_time.seconds + (uint64_t)info.system_time.seconds) * 1000000000ULL +
+         (info.user_time.microseconds + (uint64_t)info.system_time.microseconds) * 1000ULL;
+}
+
+static void *sample_threads(void *unused) {
+  static struct { thread_act_t thread; uint64_t used; int seen; } known[MOST_THREADS];
+  static uintptr_t frames[MOST_FRAMES + 2];
+  int known_count = 0, round = 0;
+  thread_act_t self = mach_thread_self();
+  while (!stopping) {
+    pause_between_samples();
+    thread_act_array_t threads;
+    mach_msg_type_number_t thread_count;
+    if (task_threads(mach_task_self(), &threads, &thread_count)) continue;
+    round++;
+    for (mach_msg_type_number_t i = 0; i < thread_count; i++) {
+      thread_act_t thread = threads[i];
+      int slot = 0;
+      while (slot < known_count && known[slot].thread != thread) slot++;
+      if (thread == self || slot == MOST_THREADS) {
+        mach_port_deallocate(mach_task_self(), thread);
+        continue;
+      }
+      if (slot == known_count) {
+        /* Keeps this reference, so the number cannot be reused for another thread. */
+        known[known_count].thread = thread;
+        known[known_count++].used = 0;
+      } else {
+        mach_port_deallocate(mach_task_self(), thread);
+      }
+      known[slot].seen = round;
+      uint64_t used = cpu_time_of(thread);
+      if (used <= known[slot].used) continue;
+      if (thread_suspend(thread)) continue;
+      int count = stack_of(thread, frames);
+      thread_resume(thread);
+      if (count == 0) continue;
+      write_sample(used - known[slot].used, frames, count);
+      known[slot].used = used;
+    }
+    mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)threads,
+                       thread_count * sizeof(thread_act_t));
+    for (int slot = known_count - 1; slot >= 0; slot--) {
+      if (known[slot].seen == round) continue;
+      mach_port_deallocate(mach_task_self(), known[slot].thread);
+      known[slot] = known[--known_count];
+    }
+  }
+  tool_time += own_cpu_time();
+  return unused;
+}
+
+#else
+#include <dirent.h>
+#include <errno.h>
+#include <execinfo.h>
+#include <link.h>
+#include <semaphore.h>
+#include <signal.h>
+#include <sys/syscall.h>
+#include <ucontext.h>
+
+static sem_t recorded;
+static uintptr_t frames[MOST_FRAMES + 2];
+static volatile int frame_count;
+static volatile uint64_t handler_time;
+static volatile int wanted; /* the request the sampler is waiting for */
+static uint64_t executable_base;
+
+static int find_executable(struct dl_phdr_info *info, size_t size, void *unused) {
+  (void)size, (void)unused;
+  executable_base = info->dlpi_addr;
+  return 1; /* the program itself comes first */
+}
+
+static uint64_t load_address(void) {
+  dl_iterate_phdr(find_executable, NULL);
+  return executable_base;
+}
+
+static void record_stack(int number, siginfo_t *info, void *context) {
+  (void)number;
+  int saved_errno = errno;
+  uint64_t started = own_cpu_time();
+  if (info->si_value.sival_int == wanted && wanted != 0) {
+    void *found[MOST_FRAMES];
+    int count = backtrace(found, MOST_FRAMES);
+    ucontext_t *state = context;
+#if defined(__x86_64__)
+    uintptr_t address = state->uc_mcontext.gregs[REG_RIP];
+#else
+    uintptr_t address = state->uc_mcontext.pc;
+#endif
+    int start = 0;
+    while (start < count && (uintptr_t)found[start] != address) start++;
+    int kept = 0;
+    frames[kept++] = address;
+    for (int i = start + 1; i < count; i++) frames[kept++] = (uintptr_t)found[i] - 1;
+    frame_count = kept;
+    handler_time = own_cpu_time() - started;
+    sem_post(&recorded);
+  }
+  errno = saved_errno;
+}
+
+static uint64_t cpu_time_of(pid_t thread) {
+  struct timespec used;
+  clockid_t clock = (clockid_t)((~(unsigned)thread << 3) | 6); /* CPU clock of one thread */
+  if (clock_gettime(clock, &used)) return 0;
+  return used.tv_sec * 1000000000ULL + used.tv_nsec;
+}
+
+/* A signal would wake a waiting thread, whose read or poll then fails with EINTR. */
+static int is_running(pid_t thread) {
+  char path[64], stat[512];
+  snprintf(path, sizeof path, "/proc/self/task/%d/stat", (int)thread);
+  int file = open(path, O_RDONLY | O_CLOEXEC);
+  if (file < 0) return 0;
+  ssize_t length = read(file, stat, sizeof stat - 1);
+  close(file);
+  if (length <= 0) return 0;
+  stat[length] = 0;
+  char *name_end = strrchr(stat, ')');
+  return name_end && name_end[1] && name_end[2] == 'R';
+}
+
+static void *sample_threads(void *unused) {
+  static struct { pid_t thread; uint64_t used; int seen; } known[MOST_THREADS];
+  int known_count = 0, request = 0, round = 0;
+  pid_t self = syscall(SYS_gettid);
+  while (!stopping) {
+    pause_between_samples();
+    DIR *folder = opendir("/proc/self/task");
+    if (!folder) continue;
+    round++;
+    struct dirent *entry;
+    while ((entry = readdir(folder))) {
+      pid_t thread = atoi(entry->d_name);
+      if (thread <= 0 || thread == self) continue;
+      int slot = 0;
+      while (slot < known_count && known[slot].thread != thread) slot++;
+      if (slot == MOST_THREADS) continue;
+      if (slot == known_count) {
+        known[known_count].thread = thread;
+        known[known_count++].used = 0;
+      }
+      known[slot].seen = round;
+      uint64_t used = cpu_time_of(thread);
+      if (used < known[slot].used) known[slot].used = 0; /* the number was reused */
+      if (used == known[slot].used) continue;
+      if (!is_running(thread)) continue;
+      struct sigaction current;
+      sigaction(SIGPROF, NULL, &current);
+      if (current.sa_sigaction != record_stack) {
+        stopping = 1; /* the program uses this signal itself, and ours could end it */
+        break;
+      }
+      siginfo_t info;
+      memset(&info, 0, sizeof info);
+      info.si_signo = SIGPROF;
+      info.si_code = SI_QUEUE;
+      info.si_pid = owner;
+      info.si_uid = getuid();
+      info.si_value.sival_int = wanted = ++request;
+      if (syscall(SYS_rt_tgsigqueueinfo, owner, thread, SIGPROF, &info)) continue;
+      struct timespec deadline;
+      clock_gettime(CLOCK_REALTIME, &deadline);
+      deadline.tv_nsec += 50000000;
+      if (deadline.tv_nsec >= 1000000000) deadline.tv_sec++, deadline.tv_nsec -= 1000000000;
+      int waited;
+      while ((waited = sem_timedwait(&recorded, &deadline)) && errno == EINTR) {}
+      wanted = 0;
+      if (waited) continue;
+      write_sample(used - known[slot].used, frames, frame_count);
+      known[slot].used = used + handler_time;
+      tool_time += handler_time;
+    }
+    closedir(folder);
+    for (int slot = known_count - 1; slot >= 0; slot--)
+      if (known[slot].seen != round) known[slot] = known[--known_count];
+  }
+  tool_time += own_cpu_time();
+  return unused;
+}
+
+static void prepare_signals(void) {
+  void *warm_up[4];
+  backtrace(warm_up, 4); /* loads what it needs now, not inside the signal handler */
+  sem_init(&recorded, 0, 0);
+  struct sigaction action;
+  memset(&action, 0, sizeof action);
+  action.sa_sigaction = record_stack;
+  action.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
+  sigaction(SIGPROF, &action, NULL);
+}
+#endif
+
+__attribute__((constructor)) static void start(void) {
+  const char *path = getenv("GIT_BURN_PROFILE");
+  if (!path) return;
+  output = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  unsetenv("GIT_BURN_PROFILE");
+#ifdef __APPLE__
+  unsetenv("DYLD_INSERT_LIBRARIES"); /* programs it starts are not measured */
+#else
+  unsetenv("LD_PRELOAD");
+  prepare_signals();
+#endif
+  if (output < 0) return;
+  owner = getpid();
+  add_text("load %llx\n", load_address());
+  if (pthread_create(&sampler, NULL, sample_threads, NULL)) output = -1;
+}
+
+__attribute__((destructor)) static void finish(void) {
+  if (output < 0 || getpid() != owner) return;
+  stopping = 1;
+  pthread_join(sampler, NULL);
+  add_text("end %llu\n", tool_time);
+  flush_text();
+}
+"""
+
+
+def measure_rust(_target, arguments, reader, folder):
+    cargo = find_program("cargo", "git burn needs it to build Rust.")
+    compiler = find_program("cc", "Rust needs a C compiler too.")
+    toolchain = []
+    if arguments and arguments[0].startswith("+"):
+        toolchain, arguments = arguments[:1], arguments[1:]
+    if not arguments or arguments[0] not in ("run", "r"):
+        fail("for Rust, use `cargo run`, such as: git burn run cargo run --release")
+    split = arguments.index("--") if "--" in arguments else len(arguments)
+    flags, program_arguments = arguments[1:split], arguments[split + 1:]
+
+    library = os.path.join(folder, "sampler.so")
+    sampler_code = os.path.join(folder, "sampler.c")
+    with open(sampler_code, "w") as output:
+        output.write(RUST_SAMPLER)
+    kind = ["-dynamiclib"] if sys.platform == "darwin" else ["-shared", "-fPIC"]
+    compiled = subprocess.run(
+        [compiler, "-O2", "-w", *kind, "-o", library, sampler_code, "-lpthread"],
+        capture_output=True, encoding="utf-8", errors="replace")
+    if compiled.returncode != 0:
+        fail(f"could not build the sampler: {compiled.stderr.strip()}")
+
+    executable, cargo_variables = build_rust([cargo, *toolchain], flags, reader)
+    profile = os.path.join(folder, "samples.txt")
+    preload = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
+    environment = {**os.environ, **cargo_variables, preload: library,
+                   "GIT_BURN_PROFILE": profile}
+    exit_code, reader.total = run_program([executable, *program_arguments], environment)
+    read_rust_samples(profile, executable, exit_code, reader)
+    return exit_code
+
+
+def rust_target_folder(workspace, scratch):
+    """Cargo decides what to rebuild by comparing file times. If two copies of a project shared
+    a folder, it could run the code of the other one, so every copy gets its own."""
+    if scratch:
+        # Backfill's copies can share: each is made after the last build, so it always is newer.
+        return os.path.join(scratch, "cargo-target")
+    name = hashlib.sha256(os.path.realpath(workspace).encode()).hexdigest()[:16]
+    return os.path.join(os.path.dirname(profile_path("cpu")), "cargo-target", name)
+
+
+def build_rust(cargo, flags, reader):
+    """Builds the optimized program, with line numbers, outside the user's folder."""
+    profile_name = "release"
+    has_profile = False
+    manifest = []
+    for index, flag in enumerate(flags):
+        if flag in ("--release", "-r"):
+            has_profile = True
+        elif flag == "--profile" and index + 1 < len(flags):
+            has_profile, profile_name = True, flags[index + 1]
+        elif flag.startswith("--profile="):
+            has_profile, profile_name = True, flag.split("=", 1)[1]
+        elif flag == "--manifest-path":
+            manifest = flags[index:index + 2]
+        elif flag.startswith("--manifest-path="):
+            manifest = [flag]
+    if not has_profile:
+        print("git burn: measuring the --release build, as debug builds are far slower",
+              file=sys.stderr)
+        flags = ["--release", *flags]
+    located = subprocess.run(
+        [*cargo, "locate-project", "--workspace", "--message-format=plain", *manifest],
+        stdout=subprocess.PIPE, encoding="utf-8")
+    if located.returncode != 0:
+        fail("cargo could not find a project here")
+    workspace = os.path.dirname(located.stdout.strip())
+    if reader.checkout:
+        refuse_files_from(reader.checkout, [os.path.join(workspace, "Cargo.toml")])
+    prefix = "CARGO_PROFILE_" + profile_name.upper().replace("-", "_")
+    environment = {
+        **os.environ,
+        "CARGO_TARGET_DIR": rust_target_folder(workspace, reader.scratch),
+        f"{prefix}_DEBUG": "line-tables-only",
+        f"{prefix}_STRIP": "none",
+    }
+    lock_path = os.path.join(workspace, "Cargo.lock")
+    had_lock = os.path.lexists(lock_path)
+    try:
+        built = subprocess.run(
+            [*cargo, "build", "--message-format=json-render-diagnostics", *flags],
+            env=environment, stdout=subprocess.PIPE, encoding="utf-8")
+    finally:
+        if not had_lock and os.path.exists(lock_path):
+            os.remove(lock_path)  # cargo just made it, and nobody asked for it
+    if built.returncode != 0:
+        fail("cargo could not build it")
+    executables, manifests = {}, {}
+    for line in split_lines(built.stdout):
+        message = json.loads(line) if line.startswith("{") else {}
+        if message.get("executable"):
+            executables[message["target"]["name"]] = message["executable"]
+            manifests[message["executable"]] = message["manifest_path"]
+    if len(executables) > 1:
+        described = subprocess.run([*cargo, "metadata", "--no-deps", "--format-version=1",
+                                    "--offline", *manifest], capture_output=True, encoding="utf-8")
+        packages = json.loads(described.stdout)["packages"] if described.returncode == 0 else []
+        defaults = {package.get("default_run") for package in packages}
+        executables = {name: path for name, path in executables.items() if name in defaults}
+    if len(executables) != 1:
+        fail("which program? Add --bin NAME, as with cargo run")
+    executable = next(iter(executables.values()))
+    manifest = manifests[executable]
+    return executable, {"CARGO_MANIFEST_DIR": os.path.dirname(manifest),
+                        "CARGO_MANIFEST_PATH": manifest}  # as `cargo run` does
+
+
+def read_rust_samples(profile, executable, exit_code, reader):
+    lines = []
+    if os.path.isfile(profile):
+        with open(profile) as source:
+            lines = split_lines(source.read())
+    if not lines or not lines[0].startswith("load "):
+        if exit_code != 0:
+            sys.exit(exit_code)
+        fail("the sampler could not start inside the program. Is it statically linked?")
+    load_address = int(lines[0].split()[1], 16)
+    samples = []
+    is_finished = lines[-1].startswith("end ")
+    if is_finished:
+        sampler_seconds = int(lines.pop().split()[1]) / 1e9
+        reader.total = max(0.0, reader.total - sampler_seconds)
+    for line in lines[1:]:
+        fields = line.split(" ")
+        if len(fields) > 1:
+            samples.append((int(fields[0]), [int(field, 16) for field in fields[1:]]))
+    if not is_finished and samples:
+        samples.pop()  # cut off when the program was stopped
+    addresses = sorted({address for _cost, frames in samples for address in frames})
+    calls_at = rust_lines(executable, load_address, addresses, os.path.dirname(profile))
+    for nanoseconds, frames in samples:
+        calls = [call for address in frames for call in calls_at.get(address, [])]
+        reader.charge(calls, nanoseconds / 1e9)
+    for calls in calls_at.values():
+        reader.source_files.update(filename for filename, _line in calls)
+
+
+def rust_lines(executable, load_address, addresses, folder):
+    """Returns {address: [(filename, line)]}, with merged functions innermost first."""
+    calls_at = {}
+    if sys.platform == "darwin":
+        # Given the program itself, atos can answer from a cache that macOS keeps by the
+        # program's id. Two builds of the same code have the same id, so it may then name files
+        # of another copy. Given a file with the line numbers, it reads that file.
+        line_numbers = os.path.join(folder, "lines")
+        extracted = subprocess.run(
+            [find_program("dsymutil", "It comes with Xcode's command line tools."),
+             "--flat", executable, "-o", line_numbers], capture_output=True)
+        if extracted.returncode != 0:
+            fail("could not read the line numbers of the program")
+        command = [find_program("atos", "It comes with Xcode's command line tools."),
+                   "-o", line_numbers, "-l", hex(load_address), "-i", "-fullPath"]
+    else:
+        command = [find_program("addr2line", "It is in the package binutils."),
+                   "-e", executable, "-i", "-a"]
+    for start in range(0, len(addresses), 2000):
+        batch = addresses[start:start + 2000]
+        offset = 0 if sys.platform == "darwin" else load_address
+        texts = [hex(address - offset) for address in batch if address >= offset]
+        result = subprocess.run([*command, *texts], capture_output=True, encoding="utf-8",
+                                errors="replace")
+        if sys.platform == "darwin":
+            # One block per address, separated by empty lines.
+            for address, block in zip(batch, result.stdout.split("\n\n")):
+                found = re.findall(r"\((/[^\n]*):(\d+)\)$", block, re.MULTILINE)
+                calls_at[address] = [(filename, int(line)) for filename, line in found]
+        else:
+            address = None
+            for line in split_lines(result.stdout):
+                if line.startswith("0x"):
+                    address = int(line, 16) + offset
+                    calls_at[address] = []
+                    continue
+                match = re.match(r"(/.*):(\d+|\?)(?: \(discriminator \d+\))?$", line)
+                if match and address is not None:
+                    line_number = int(match[2]) if match[2] != "?" else 0
+                    calls_at[address].append((os.path.normpath(match[1]), line_number))
+    return calls_at
+
+
+def refuse_files_from(checkout, filenames):
+    checkout_paths = RepoPaths(checkout, SKIPPED_FOLDERS - {"vendor"})
+    for filename in sorted(filenames):
+        path = checkout_paths.lookup(filename)
+        if path is not None:
+            fail(f"it loaded {path} from your current checkout instead of this commit")
+
+
+def refuse_code_from(checkout):
+    """Stops if the script imported today's code instead of the commit being measured."""
+    checkout_paths = RepoPaths(checkout, SKIPPED_FOLDERS - {"vendor"})
+    for module in list(sys.modules.values()):
+        filename = getattr(module, "__dict__", {}).get("__file__")
+        path = checkout_paths.lookup(filename) if isinstance(filename, str) else None
+        if path is not None:
+            fail(f"it loaded {path} from your current checkout instead of this commit "
+                 "(often caused by `pip install -e` or PYTHONPATH)")
+
+
+def save_profile(meter, root, destination, history_path, kind, version, script_path, scratch=None):
+    files = {}
+    if script_path is not None:
+        # Listed even if it was too quick to sample, so its cost shows as 0, not missing.
+        full_path = os.path.join(root, script_path)
+        if os.path.isfile(full_path):
+            files[script_path] = {"hash": file_hash(full_path), "lines": {}}
+    for (path, line_number), cost in meter.cost_by_line.items():
+        full_path = os.path.join(root, path)
+        if not os.path.isfile(full_path):
+            continue
+        if path not in files:
+            files[path] = {"hash": file_hash(full_path), "lines": {}}
+        files[path]["lines"][str(line_number)] = cost
+    write_json(destination, {"total": meter.total, "files": files})
+    version["missed_peak"] = meter.missed_peak
+    save_to_history(history_path, kind, version, meter.total, files, root)
+    if scratch:
+        # Tells backfill that this very run was measured, and not some earlier one.
+        write_json(os.path.join(scratch, RESULT_FILE),
+                   {"total": meter.total, "missed_peak": meter.missed_peak})
+    measured = format_cost(meter.total, meter.unit) + missed_peak_note(meter.missed_peak)
+    print(f"\ngit burn: measured {measured} across {len(files)} file(s)", file=sys.stderr)
+    placed = sum(sum(measured_file["lines"].values()) for measured_file in files.values())
+    if placed < meter.total / 2 and kind == "cpu":
+        elsewhere = format_cost(meter.total - placed, meter.unit)
+        print(f"git burn: {elsewhere} of it was not on a line of your files, such as starting up "
+              "or clearing memory", file=sys.stderr)
+
+
+def missed_peak_note(missed_peak):
+    if not missed_peak:
+        return ""
+    return f" (missed a short spike to {format_cost(missed_peak, 'bytes')})"
+
+
+def save_to_history(history_path, kind, version, total, files, root):
+    files_with_source = {}
+    for path, measured_file in files.items():
+        with open(os.path.join(root, path), encoding="utf-8", errors="replace") as source:
+            code = source.read()
+        files_with_source[path] = {**measured_file, "code": code}
+    kept = []
+    for entry in load_history(history_path):
+        same_slot = entry["dirty"] and version["dirty"]
+        if not entry["dirty"] and not version["dirty"]:
+            same_slot = entry["commit"] == version["commit"]
+        if not (entry["kind"] == kind and same_slot):
+            kept.append(entry)
+    kept.append({**version, "kind": kind, "total": total, "files": files_with_source})
+    kept.sort(key=lambda entry: (entry["dirty"], entry["time"]))
+    newest_versions = []
+    for entry in reversed(kept):
+        key = (entry["commit"], entry["dirty"])
+        if key not in newest_versions:
+            newest_versions.append(key)
+    newest_versions = newest_versions[:VERSIONS_KEPT]
+    kept = [entry for entry in kept if (entry["commit"], entry["dirty"]) in newest_versions]
+    write_json(history_path, kept)
+
+
+def load_profile(kind):
+    path = profile_path(kind)
+    if not os.path.isfile(path):
+        flag = "--mem " if kind == "mem" else ""
+        fail(f"nothing measured yet. Run: git burn run {flag}your_script.py")
+    with open(path) as source:
+        return json.load(source)
+
+
+def format_cost(cost, unit):
+    if unit == "dollars":
+        return f"${cost:,.2f}"
+    if unit == "bytes":
+        if cost >= 1024 * 1024:
+            return f"{cost / 1024 / 1024:.1f} MB"
+        return f"{cost / 1024:.0f} KB"
+    if cost >= 1:
+        return f"{cost:.2f} s"
+    return f"{cost * 1000:.0f} ms"
+
+
+def blame(root, path, commit=None):
+    """Returns {line number: (short commit, author)} for the file on disk, or at a commit."""
+    revision = [commit] if commit else []
+    output = git("-C", root, "blame", "--line-porcelain", *revision, "--", path, check=False)
+    owners = {}
+    commit = author = ""
+    line_number = 0
+    expecting_header = True
+    for line in split_lines(output):
+        if expecting_header:
+            fields = line.split()
+            commit = fields[0]
+            line_number = int(fields[2])
+            expecting_header = False
+        elif line.startswith("author "):
+            author = line[len("author "):]
+        elif line.startswith("\t"):
+            if set(commit) == {"0"}:
+                owners[line_number] = ("-" * 7, "uncommitted")
+            else:
+                owners[line_number] = (commit[:7], author)
+            expecting_header = True
+    return owners
+
+
+def view_options(program, arguments, takes_file):
+    parser = argparse.ArgumentParser(prog=program)
+    if takes_file:
+        parser.add_argument("file")
+        parser.add_argument("--hot", action="store_true", help="only lines that cost something")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--cpu", action="store_true", help="CPU time (default)")
+    mode.add_argument("--mem", action="store_true", help="memory held at the peak")
+    mode.add_argument("--dollars", action="store_true", help="share of --bill, by CPU time")
+    parser.add_argument("--bill", type=float, help="what this service costs you per month")
+    options = parser.parse_args(arguments)
+    if options.dollars and options.bill is None:
+        parser.error("--dollars needs --bill, e.g. --bill 400")
+    if options.bill is not None and not options.dollars:
+        parser.error("--bill only works with --dollars")
+    return options
+
+
+def scale_for(options, profile):
+    """Returns (multiplier, unit) to turn measured cost into what gets shown."""
+    if options.mem:
+        return 1.0, "bytes"
+    if options.dollars:
+        return options.bill / max(profile["total"], 1e-9), "dollars"
+    return 1.0, "seconds"
+
+
+def heat(text, share, use_color):
+    if not use_color or share < 0.01:
+        return text
+    color = "33"
+    if share >= 0.25:
+        color = "1;31"
+    elif share >= 0.05:
+        color = "31"
+    return f"\033[{color}m{text}\033[0m"
+
+
+def command_show(arguments):
+    options = view_options("git burn", arguments, takes_file=True)
+    root = repo_root()
+    full_path = os.path.realpath(options.file)
+    if not os.path.isfile(full_path):
+        fail(f"no such file: {options.file}")
+    path = os.path.relpath(full_path, root)
+
+    profile = load_profile("mem" if options.mem else "cpu")
+    measured_file = profile["files"].get(path)
+    if measured_file is None:
+        fail(f"{path} did not show up in the last measurement")
+    if measured_file["hash"] != file_hash(full_path):
+        fail(f"{path} changed since it was measured, so line numbers may be wrong. Run it again.")
+
+    scale, unit = scale_for(options, profile)
+    owners = blame(root, path)
+    use_color = sys.stdout.isatty() or "FORCE_COLOR" in os.environ
+    file_total = 0.0
+    with open(full_path, encoding="utf-8", errors="replace") as source:
+        code_lines = split_lines(source.read())
+    for line_number, code in enumerate(code_lines, start=1):
+        cost = measured_file["lines"].get(str(line_number), 0.0)
+        file_total += cost
+        share = cost / max(profile["total"], 1e-9)
+        if options.hot and share < 0.001:
+            continue
+        label = ""
+        if share >= 0.001:
+            label = f"{format_cost(cost * scale, unit)} {share:4.0%}"
+        commit, author = owners.get(line_number, ("-" * 7, "untracked"))
+        row_label = heat(f"{label:>16}", share, use_color)
+        row_code = heat(code, share, use_color)
+        print(f"{row_label}  {commit} {printable(author[:12]):<12} {line_number:>4}  {row_code}")
+
+    total_text = format_cost(file_total * scale, unit)
+    everything = format_cost(profile["total"] * scale, unit)
+    period = " a month" if unit == "dollars" else ""
+    print(f"\n{path}: {total_text} of {everything}{period}")
+
+
+def command_top(arguments):
+    options = view_options("git burn top", arguments, takes_file=False)
+    root = repo_root()
+    profile = load_profile("mem" if options.mem else "cpu")
+    scale, unit = scale_for(options, profile)
+    cost_by_author = defaultdict(float)
+    for path, measured_file in profile["files"].items():
+        full_path = os.path.join(root, path)
+        if not os.path.isfile(full_path) or file_hash(full_path) != measured_file["hash"]:
+            print(f"skipped {path}: changed since it was measured", file=sys.stderr)
+            continue
+        owners = blame(root, path)
+        for line_number, cost in measured_file["lines"].items():
+            _commit, author = owners.get(int(line_number), ("", "untracked"))
+            cost_by_author[author] += cost
+    ranked = sorted(cost_by_author.items(), key=lambda item: item[1], reverse=True)
+    for author, cost in ranked:
+        share = cost / max(profile["total"], 1e-9)
+        bar = "█" * round(share * 30)
+        print(f"{printable(author[:20]):<20} {format_cost(cost * scale, unit):>10} {share:4.0%}  {bar}")
+    unassigned = profile["total"] - sum(cost_by_author.values())
+    unassigned_share = unassigned / max(profile["total"], 1e-9)
+    if unassigned_share >= 0.005:
+        cost_text = format_cost(unassigned * scale, unit)
+        print(f"{'(outside your code)':<20} {cost_text:>10} {unassigned_share:4.0%}")
+
+
+def new_version(entry, code):
+    return {
+        "label": "edits" if entry["dirty"] else entry["commit"][:7],
+        "commit": "" if entry["dirty"] else entry["commit"],
+        "subject": "Uncommitted edits" if entry["dirty"] else entry["subject"],
+        "author": "" if entry["dirty"] else entry["author"],
+        "code": split_lines(code),
+        "lines": {},
+        "total": {},
+    }
+
+
+def versions_at(root, path, commits, kinds):
+    """One column per commit, in the order given, even where the file cost nothing."""
+    entries_by_commit = defaultdict(list)
+    for entry in load_history():
+        if not entry["dirty"] and entry["kind"] in kinds:
+            entries_by_commit[entry["commit"]].append(entry)
+    versions = []
+    for commit in commits:
+        # Empty if the file did not exist yet, which the map draws as stripes.
+        code = git("-C", root, "show", f"{commit}:{path}", check=False)
+        version = new_version(entries_by_commit[commit][0], code.replace("\r\n", "\n"))
+        for entry in entries_by_commit[commit]:
+            measured_file = entry["files"].get(path, {"lines": {}})
+            version["lines"][entry["kind"]] = measured_file["lines"]
+            version["total"][entry["kind"]] = entry["total"]
+        versions.append(version)
+    return versions
+
+
+def versions_of(path):
+    """Groups CPU and memory measurements of the same code into one column."""
+    versions = {}
+    for entry in load_history():
+        measured_file = entry["files"].get(path)
+        if measured_file is None:
+            continue
+        key = (entry["commit"], entry["dirty"], measured_file["hash"])
+        if key not in versions:
+            versions[key] = new_version(entry, measured_file["code"])
+        versions[key]["lines"][entry["kind"]] = measured_file["lines"]
+        versions[key]["total"][entry["kind"]] = entry["total"]
+    return list(versions.values())
+
+
+def align_versions(versions):
+    """Merges every version into one list of rows. A row holds its line number per version."""
+    rows = []
+    previous_code = []
+    previous_rows = []
+    for index, version in enumerate(versions):
+        code = version["code"]
+        version_rows = [None] * len(code)
+        matcher = difflib.SequenceMatcher(None, previous_code, code, autojunk=False)
+        for tag, old_start, old_end, new_start, new_end in matcher.get_opcodes():
+            if tag == "equal":
+                for offset in range(old_end - old_start):
+                    version_rows[new_start + offset] = previous_rows[old_start + offset]
+                continue
+            # Added lines go right after whatever they replaced or followed.
+            position = 0
+            if old_end > 0:
+                last_old_row = previous_rows[old_end - 1]
+                position = next(n for n, row in enumerate(rows) if row is last_old_row) + 1
+            for new_line in range(new_start, new_end):
+                row = {"code": code[new_line], "numbers": {}}
+                rows.insert(position, row)
+                position += 1
+                version_rows[new_line] = row
+        for line_index, row in enumerate(version_rows):
+            row["numbers"][index] = line_index + 1
+        previous_code = code
+        previous_rows = version_rows
+    return rows
+
+
+def command_map(arguments):
+    parser = argparse.ArgumentParser(prog="git burn map")
+    parser.add_argument("file")
+    parser.add_argument("--bill", type=float, help="monthly bill for the version before the latest")
+    parser.add_argument("--last", type=int, default=5, help="versions to show (default 5)")
+    parser.add_argument("-o", "--output", help="where to write the HTML")
+    options = parser.parse_args(arguments)
+    if options.last < 1:
+        parser.error("--last must be at least 1")
+    root = repo_root()
+    path = os.path.relpath(os.path.realpath(options.file), root)
+    versions = versions_of(path)[-options.last:]
+    if not versions:
+        fail(f"{path} has not been measured yet. Run: git burn run your_script.py")
+    output_path = options.output or os.path.basename(path) + ".burn.html"
+    write_map(root, path, versions, options.bill, output_path)
+    print(f"Wrote {output_path}: {len(versions)} version(s) of {path}")
+
+
+def write_map(root, path, versions, bill, output_path):
+    rows = align_versions(versions)
+    owners_by_version = [blame(root, path, version["commit"] or None) for version in versions]
+    for row in rows:
+        newest = max(row["numbers"])
+        owner = owners_by_version[newest].get(row["numbers"][newest], ("", "untracked"))
+        row["owner"] = f"{owner[1]} {owner[0]}".strip()
+        for kind in ("cpu", "mem"):
+            costs = []
+            for index, version in enumerate(versions):
+                number = row["numbers"].get(index)
+                if kind not in version["lines"] or number is None:
+                    costs.append(None)
+                else:
+                    costs.append(version["lines"][kind].get(str(number), 0))
+            row[kind] = costs
+        row["number"] = row["numbers"].get(len(versions) - 1)
+        del row["numbers"]
+    columns = []
+    for version in versions:
+        columns.append({key: version[key] for key in ("label", "subject", "author", "total")})
+    data = {"path": path, "bill": bill, "versions": columns, "rows": rows}
+    embedded = json.dumps(data).replace("<", "\\u003c")
+    with open(output_path, "w", encoding="utf-8") as output:
+        output.write(MAP_PAGE.replace("__DATA__", embedded))
+
+
+def command_backfill(arguments):
+    parser = argparse.ArgumentParser(
+        prog="git burn backfill",
+        description="Measures the last COUNT commits and writes a heatmap. "
+                    "Options go before the script; anything after it is passed to the script.")
+    parser.add_argument("count", type=int, help="how many commits to measure")
+    parser.add_argument("--mem", action="store_true", help="also measure memory (much slower)")
+    parser.add_argument("--yes", action="store_true", help="do not ask before running")
+    parser.add_argument("--bill", type=float, help="monthly bill for the version before the latest")
+    parser.add_argument("--file", help="draw this file, and measure the commits that changed it "
+                                       "(default: draw the most expensive file)")
+    parser.add_argument("--keep-script", action="store_true",
+                        help="run today's copy of the script on every commit")
+    parser.add_argument("-o", "--output", help="where to write the HTML")
+    parser.add_argument("-m", dest="module", action="store_true", help="run a module")
+    parser.add_argument("target")
+    parser.add_argument("target_arguments", nargs=argparse.REMAINDER)
+    options = parser.parse_args(arguments)
+    if not 1 <= options.count <= VERSIONS_KEPT:
+        parser.error(f"count must be between 1 and {VERSIONS_KEPT}")
+    if options.keep_script and options.module:
+        parser.error("--keep-script needs a script file, not -m")
+    language = "python" if options.module else language_of(options.target)
+    if options.mem and language != "python":
+        parser.error("--mem only works with Python for now")
+
+    root = repo_root()
+    # Git sets these for hooks. They would point its commands at the user's own files.
+    for name in git("rev-parse", "--local-env-vars").split():
+        os.environ.pop(name, None)
+    if repo_root() != root:
+        fail("GIT_DIR points at another repo")
+    script = None
+    script_path = None
+    if not options.module:
+        script = script_among(options.target, options.target_arguments)
+        if script is not None:
+            script_path = path_in_repo(root, script)
+    if options.keep_script and script_path is None:
+        parser.error("--keep-script needs a script file")
+    file_to_draw = path_in_repo(root, options.file) if options.file else None
+    if options.keep_script and not os.path.isfile(script):
+        fail(f"no such script: {script}")
+    if options.keep_script and file_to_draw == script_path:
+        fail("--keep-script runs the same script every time, so there is no history to draw")
+    commits = recent_commits(root, options.count, file_to_draw)
+    confirm_backfill(options, root, commits)
+
+    # Turns a polite kill or a closed terminal into an exit that still cleans up.
+    for signal_number in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(signal_number) != signal.SIG_IGN:
+            signal.signal(signal_number, lambda number, _frame: sys.exit(128 + number))
+
+    measured = []
+    session = os.path.realpath(tempfile.mkdtemp(prefix="git-burn-"))
+    lacks_script = False
+    try:
+        for position, (commit, subject) in enumerate(commits, start=1):
+            print(f"[{position:>{len(str(len(commits)))}}/{len(commits)}] {commit[:7]} "
+                  f"{printable(subject[:40]):<40} ", end="", flush=True)
+            costs, problem = measure_commit(
+                root, commit, language, script, script_path, options, session)
+            if costs:
+                measured.append(commit)
+            elif problem.endswith("is not in this commit"):
+                lacks_script = True
+            print(", ".join(filter(None, [*costs, problem])), flush=True)
+    except KeyboardInterrupt:
+        print("\ngit burn: stopped. The temporary copy was removed.", file=sys.stderr)
+        sys.exit(130)
+    finally:
+        remove_folder(session)
+
+    if len(measured) < len(commits):
+        print("\nSkipped commits are left out of the heatmap. Each commit runs in a clean copy: "
+              "files git does\nnot track, such as .env or local data, are not there, and it uses "
+              "the packages installed today.")
+    if lacks_script and script_path is not None and os.path.isfile(script):
+        print("To run today's copy of the script on every commit, add --keep-script.")
+    if not measured:
+        fail("no commit could be measured")
+
+    cost_by_file = cost_of_files(measured)
+    if file_to_draw is None:
+        if script_path is not None and not options.keep_script:
+            cost_by_file.setdefault(script_path, 0.0)
+        if not cost_by_file:
+            fail("it ran too quickly to measure any line of your code")
+        file_to_draw = max(cost_by_file, key=lambda path: (cost_by_file[path], path == script_path))
+    kinds = ["cpu", "mem"] if options.mem else ["cpu"]
+    versions = versions_at(root, file_to_draw, measured, kinds)
+    if not any(version["code"] for version in versions):
+        fail(f"{file_to_draw} is not in any measured commit")
+    output_path = os.path.abspath(
+        options.output or os.path.basename(file_to_draw) + ".burn.html")
+    write_map(root, file_to_draw, versions, options.bill, output_path)
+    if file_to_draw != script_path and not options.file:
+        print(f"\nDrawing {file_to_draw}, the most expensive file. Use --file to pick another.")
+    print(f"\nHeatmap of {len(measured)} commit(s): {output_path}")
+
+
+def path_in_repo(root, filename):
+    full_path = os.path.realpath(filename)
+    if not full_path.startswith(root + os.sep):
+        fail(f"{filename} is not inside this repo")
+    return os.path.relpath(full_path, root)
+
+
+def recent_commits(root, count, changed_file):
+    """Returns [(commit, subject)], oldest first, following the main line through merges."""
+    only_file = [f":(top,literal){changed_file}"] if changed_file else []
+    output = git("-C", root, "log", "--first-parent", f"--max-count={count}",
+                 "--format=%H%x00%s", "HEAD", "--", *only_file, check=False)
+    commits = [tuple(line.split("\0")) for line in split_lines(output)] if output else []
+    if not commits:
+        fail(f"no commit changed {changed_file}" if changed_file else "this repo has no commits yet")
+    return commits[::-1]
+
+
+def confirm_backfill(options, root, commits):
+    runs = len(commits) * (2 if options.mem else 1)
+    module_flag = ["-m"] if options.module else []
+    command = shlex.join([*module_flag, options.target, *options.target_arguments])
+    which = f"last {len(commits)} commit(s)"
+    if options.file:
+        which += f" that changed {options.file}"
+    print(f"This runs your program {runs} time(s) across the {which}:\n\n"
+          f"  {command}\n\n"
+          "Every run is real. Anything it sends, deletes or writes elsewhere happens each time.")
+    if options.mem:
+        print("Memory runs can be 10 to 50 times slower than normal.")
+    if git("-C", root, "status", "--porcelain", "--untracked-files=no").strip():
+        print("Your uncommitted edits are not included.")
+    if not options.yes:
+        if not sys.stdin.isatty():
+            fail("add --yes to run without being asked")
+        try:
+            answer = input("Continue? [y/N] ")
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        if answer.strip().lower() not in ("y", "yes"):
+            fail("nothing was run")
+    print()
+
+
+def measure_commit(root, commit, language, script, script_path, options, session):
+    """Runs the program in a temporary copy of one commit. Returns (costs, problem)."""
+    folder = os.path.join(session, commit[:12])
+    os.makedirs(folder)
+    # Keeps the project's folder name, in case the script looks at it.
+    worktree = os.path.join(folder, os.path.basename(root))
+    costs = []
+    try:
+        added = subprocess.run(
+            ["git", "-C", root, *GIT_WITHOUT_HOOKS,
+             "worktree", "add", "--quiet", "--detach", worktree, commit],
+            capture_output=True, encoding="utf-8", errors="replace")
+        if added.returncode != 0:
+            return costs, f"skipped: {last_line(added.stderr) or 'git could not check it out'}"
+        # Start from the same subfolder the user is in.
+        start_folder = os.path.join(worktree, os.path.relpath(os.path.realpath(os.getcwd()), root))
+        start_folder = os.path.normpath(start_folder)
+        if options.keep_script:
+            copied_script = os.path.join(worktree, script_path)
+            script_folder = os.path.dirname(copied_script)
+            # In an old commit, this may be a link to somewhere outside the copy.
+            if not is_inside(script_folder, worktree):
+                return costs, f"skipped: {os.path.dirname(script_path)} is a link in this commit"
+            os.makedirs(script_folder, exist_ok=True)
+            if os.path.lexists(copied_script):
+                os.remove(copied_script)
+            shutil.copyfile(os.path.join(root, script_path), copied_script)
+        if script_path is not None and not os.path.isfile(os.path.join(worktree, script_path)):
+            return costs, f"skipped: {script_path} is not in this commit"
+        if not os.path.isdir(start_folder):
+            return costs, "skipped: the folder you are in is not in this commit"
+        if language == "node":
+            problem = copy_node_packages(root, worktree)
+            if problem is not None:
+                return costs, f"skipped: {problem}"
+
+        command_words = []
+        for word in [options.target, *options.target_arguments]:
+            if word == script and script_path is not None:
+                word = os.path.relpath(os.path.join(worktree, script_path), start_folder)
+            command_words.append(word_for_copy(word, root, worktree))
+        for kind in (["cpu", "mem"] if options.mem else ["cpu"]):
+            command = [sys.executable, os.path.realpath(__file__), "run",
+                       "--backfill-from", root, "--scratch", session]
+            if kind == "mem":
+                command.append("--mem")
+            if options.keep_script:
+                command.append("--hide-script")
+            if options.module:
+                command.append("-m")
+            command += command_words
+            result_path = os.path.join(session, RESULT_FILE)
+            if os.path.exists(result_path):
+                os.remove(result_path)
+            problem = run_quietly(command, start_folder, os.path.join(folder, "output.txt"))
+            if problem is None:
+                if not os.path.isfile(result_path):
+                    problem = "it ended before it could be measured"
+                else:
+                    with open(result_path) as source:
+                        result = json.load(source)
+                    cost = format_cost(result["total"], "bytes" if kind == "mem" else "seconds")
+                    costs.append(cost + missed_peak_note(result["missed_peak"]))
+            if problem is not None:
+                problem = printable(problem)
+                return costs, f"memory failed: {problem}" if costs else f"skipped: {problem}"
+        return costs, None
+    finally:
+        remove_worktree(root, worktree, folder)
+
+
+def is_inside(path, folder):
+    real_path = os.path.realpath(path)
+    real_folder = os.path.realpath(folder)
+    return real_path == real_folder or real_path.startswith(real_folder + os.sep)
+
+
+def word_for_copy(word, root, worktree):
+    """Points a full path to a file of the project at the commit's own version of that file."""
+    before, equals, path = word.partition("=") if word.startswith("-") else ("", "", word)
+    if os.path.isabs(path) and is_inside(path, root):
+        in_copy = os.path.join(worktree, os.path.relpath(os.path.realpath(path), root))
+        if os.path.exists(in_copy):
+            return before + equals + in_copy
+    return word
+
+
+def node_package_folders(root):
+    """The folders of the project, relative to it, that have a node_modules folder."""
+    listed = git("-C", root, "ls-files", "-z", "--", "package.json", "*/package.json")
+    folders = {os.path.dirname(path) for path in listed.split("\0") if path} | {""}
+    return sorted(
+        folder for folder in folders if os.path.isdir(os.path.join(root, folder, "node_modules")))
+
+
+def copy_node_packages(root, worktree):
+    """Git does not store installed packages, so every commit gets a copy of today's.
+
+    A copy, not a link: a program can then change its packages without changing the user's.
+    Links to packages that are part of the project lead to the commit's own version, as they
+    are relative. Returns a problem, or None.
+    """
+    for folder in node_package_folders(root):
+        installed = os.path.realpath(os.path.join(root, folder, "node_modules"))
+        copied = os.path.join(worktree, folder, "node_modules")
+        if not os.path.isdir(os.path.dirname(copied)) or os.path.lexists(copied):
+            continue
+        if sys.platform == "darwin":
+            # Instant, and takes no space, if both are on the same disk.
+            system = ctypes.CDLL(None)
+            if system.clonefile(os.fsencode(installed), os.fsencode(copied), 0) == 0:
+                continue
+            command = ["cp", "-R", installed, copied]
+        else:
+            command = ["cp", "-R", "--reflink=auto", installed, copied]
+        result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace")
+        if result.returncode != 0:
+            return f"could not copy node_modules: {last_line(result.stderr)}"
+    return None
+
+
+def run_quietly(command, folder, output_path):
+    """Returns None if the command worked, or a short reason why it did not."""
+    environment = {**os.environ, "PWD": folder}
+    for name in ("OLDPWD", "INIT_CWD"):
+        environment.pop(name, None)  # these would point at the user's own files
+    with open(output_path, "w+", encoding="utf-8", errors="replace") as output:
+        # In its own group, so that everything it starts can be stopped with it.
+        process = subprocess.Popen(command, cwd=folder, env=environment, start_new_session=True,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=output)
+        try:
+            exit_code = process.wait()
+        finally:
+            stop_group(process)
+        if exit_code == 0:
+            return None
+        output.seek(0)
+        reason = main_error(output.read())
+    return reason or f"it exited with code {exit_code}"
+
+
+def stop_group(process):
+    """Stops a program and whatever it left running, before its folder is removed."""
+    with IgnoredSignals():
+        for signal_number in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(process.pid, signal_number)
+            except (ProcessLookupError, PermissionError):
+                break  # nothing is left
+            deadline = time.monotonic() + SECONDS_TO_STOP
+            while time.monotonic() < deadline:
+                process.poll()  # collects it, so that it no longer counts as running
+                try:
+                    os.killpg(process.pid, 0)
+                except (ProcessLookupError, PermissionError):
+                    break
+                time.sleep(0.02)
+        process.wait()
+
+
+class IgnoredSignals:
+    """Cleaning up must not be interrupted, for example by a second Ctrl-C."""
+
+    def __enter__(self):
+        self.handlers = {
+            number: signal.signal(number, signal.SIG_IGN)
+            for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+
+    def __exit__(self, *_error):
+        for number, handler in self.handlers.items():
+            signal.signal(number, handler)
+
+
+def main_error(text):
+    """The most telling line of an error message. Python puts it last; others do not."""
+    lines = [line.strip() for line in text.splitlines()]
+    for pattern in (r"error(\[E\d+\])?: .*", r"panic: .*", r"(Uncaught )?\w*Error( \[\w+\])?: .*"):
+        for line in lines:
+            if re.fullmatch(pattern, line):
+                return line[:200]
+    for index, line in enumerate(lines[:-1]):
+        if re.match(r"thread '.*' .*panicked at ", line):
+            return f"panicked: {lines[index + 1]}"[:200]
+    for line in lines:
+        if re.match(r"\S+\.go:\d+:\d+: ", line):
+            return line[:200]
+    return last_line(text)
+
+
+def last_line(text):
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    return lines[-1].replace("git burn: ", "", 1)[:200]
+
+
+def cost_of_files(commits):
+    cost_by_file = defaultdict(float)
+    for entry in load_history():
+        if entry["kind"] == "cpu" and not entry["dirty"] and entry["commit"] in commits:
+            for path, measured_file in entry["files"].items():
+                cost_by_file[path] += sum(measured_file["lines"].values())
+    return cost_by_file
+
+
+def remove_worktree(root, worktree, folder):
+    with IgnoredSignals():
+        remove_command = ["git", "-C", root, *GIT_WITHOUT_HOOKS,
+                          "worktree", "remove", "--force", worktree]
+        subprocess.run(remove_command, capture_output=True)
+        if os.path.lexists(worktree):
+            shutil.rmtree(worktree, ignore_errors=True)
+            subprocess.run(remove_command, capture_output=True)
+        remove_folder(folder)
+
+
+def remove_folder(folder):
+    with IgnoredSignals():
+        shutil.rmtree(folder, ignore_errors=True)
+        if os.path.exists(folder):
+            print(f"\ngit burn: could not remove {folder}", file=sys.stderr)
+
+
+MAP_PAGE = r'''<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>git burn map</title>
+<style>
+:root{color-scheme:dark;--page:#0b0b0b;--surface:#141414;--ink:#efefef;--muted:#9c9c9c;--line:#303030}
+*{box-sizing:border-box}
+body{margin:0;padding:20px 16px 40px;background:var(--page);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:auto}
+h1{font-size:22px;margin:0 0 2px;overflow-wrap:anywhere}
+p{margin:0;color:var(--muted)}
+.controls{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;margin:16px 0 12px}
+.modes{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--surface)}
+button{font:inherit;color:var(--ink);background:none;border:0;padding:9px 14px;cursor:pointer}
+button[aria-pressed="true"]{background:var(--ink);color:var(--page)}
+label{display:inline-flex;gap:7px;align-items:center;min-height:40px}
+input[type="number"]{font:inherit;width:90px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--ink)}
+.scroll{overflow-x:auto;background:var(--surface);border:1px solid var(--line);border-radius:10px}
+table{border-collapse:separate;border-spacing:2px;font-variant-numeric:tabular-nums}
+th{font-size:12px;font-weight:600;padding:8px 6px;text-align:center;vertical-align:bottom;line-height:1.3;max-width:104px}
+th small{display:block;font-size:11px;font-weight:400;color:var(--muted)}
+th.code{text-align:left}
+td{height:26px;padding:0 6px;font-size:12px;white-space:nowrap}
+.number{color:var(--muted);text-align:right;min-width:32px}
+td.cell{min-width:76px;text-align:center;border-radius:4px}
+td.absent{background:repeating-linear-gradient(135deg,transparent 0 5px,#242424 5px 6px)}
+td.heaviest{font-weight:700;box-shadow:0 0 0 2px #fff,0 0 14px 3px #fde72588;position:relative}
+td.code{font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre}
+.code{position:sticky;left:0;z-index:1;box-shadow:0 0 0 2px var(--surface);background:var(--surface);max-width:430px;overflow:hidden;text-overflow:ellipsis}
+td.message{max-width:none;padding:12px;white-space:normal}
+tr.removed td.code{color:var(--muted);text-decoration:line-through}
+tfoot td{border-top:1px solid var(--line);height:34px;font-weight:600;text-align:center}
+tfoot tr.elsewhere td{height:28px;font-weight:400;color:var(--muted)}
+tfoot tr.elsewhere+tr td{border-top:0}
+tfoot td.code{font:600 12px system-ui,sans-serif;text-align:left}
+.legend{display:flex;flex-wrap:wrap;gap:6px 18px;margin-top:12px;font-size:13px;color:var(--muted)}
+.legend span{display:inline-flex;align-items:center;gap:6px}
+.ramp{width:90px;height:12px;border-radius:3px}
+[hidden]{display:none!important}
+#replay{border:1px solid var(--line);border-radius:8px;background:var(--surface)}
+#player{position:sticky;top:0;z-index:3;padding:10px 0;background:var(--page)}
+/* Text here is cut off instead of wrapping, so that the page does not jump between commits. */
+#player p{display:flex;gap:10px;align-items:baseline;margin-bottom:8px;white-space:nowrap;font-variant-numeric:tabular-nums}
+#player strong{color:var(--ink);font-size:17px}
+#shownName,#shownDetails{overflow:hidden;text-overflow:ellipsis}
+#shownDetails{flex:1 9 auto}
+.track{display:flex;gap:10px;align-items:center}
+#play{min-width:92px;border:1px solid var(--line);border-radius:8px;background:var(--surface)}
+.timeline{position:relative;flex:1;min-width:0;height:44px;border-radius:4px}
+.timeline:focus-within{outline:2px solid var(--ink);outline-offset:3px}
+#totals{display:flex;height:100%;align-items:flex-end}
+#totals i{flex:1;min-width:0;border-right:2px solid var(--page);border-radius:3px 3px 0 0;background:#4a4a4a}
+#totals i.shown{background:var(--ink)}
+/* The thumb is as wide as one commit, so clicking a commit's bar always picks that commit. */
+#position{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer;appearance:none;-webkit-appearance:none}
+#position::-webkit-slider-thumb{-webkit-appearance:none;width:var(--commit-width);height:44px}
+#position::-moz-range-thumb{width:var(--commit-width);height:44px;border:0}
+table.replay{width:100%}
+.replay .bar{width:100%;min-width:60px;padding:0}
+.replay .bar i{display:block;width:0;height:18px;border-radius:0 4px 4px 0}
+.replay td{transition:opacity var(--move) ease}
+.replay td.cell{transition:background-color var(--move) ease,box-shadow var(--move) ease}
+.replay .bar i{transition:width var(--move) ease,background-color var(--move) ease}
+.replay tr.missing td.number,.replay tr.missing td.code{color:#6e6e6e}
+#tip{position:fixed;z-index:4;max-width:280px;padding:9px 11px;border-radius:8px;background:var(--ink);color:var(--page);font-size:13px;pointer-events:none}
+@media (max-width:599px){.code{max-width:140px}td.code{font-size:11px}td.cell{min-width:66px}td{padding:0 4px}.replay .change{display:none}
+ .indent{font-size:.4em}
+ #player p{flex-wrap:wrap;gap:0 10px}#shownName{flex:0 0 100%}#shownDetails{flex:1 1 0}}
+@media (prefers-reduced-motion:reduce){.replay td,.replay td.cell,.replay .bar i{transition:none}}
+</style>
+<main>
+<h1 id="title"></h1><p id="summary"></p>
+<div class="controls">
+ <div class="modes"><button data-mode="cpu">CPU</button><button data-mode="mem">Memory</button><button data-mode="dollars">Dollars</button></div>
+ <label id="billBox">Monthly bill for <span id="billVersion"></span> $<input id="bill" type="number" min="0" inputmode="decimal"></label>
+ <label><input id="hot" type="checkbox"> Focus: big nodes only</label>
+ <button id="replay"></button>
+</div>
+<div id="player" hidden>
+ <p><strong id="shownName"></strong><span id="shownDetails"></span><span><strong id="shownTotal"></strong> <span id="shownChange"></span></span></p>
+ <div class="track"><button id="play"></button><div class="timeline"><div id="totals"></div><input id="position" type="range" min="0" step="1" aria-label="Commit shown"></div></div>
+</div>
+<div class="scroll"><table id="table"></table></div>
+<div class="legend"><span>Low <i class="ramp" id="ramp"></i> High</span><span>★ king node: the most expensive line in that commit</span><span>0: too small to measure</span><span>Striped: line not in that commit</span><span id="changeKey"></span></div>
+<p id="note" style="font-size:13px;margin-top:10px"></p>
+</main>
+<div id="tip" hidden></div>
+<script>
+const DATA = __DATA__;
+const RAMP = ["#2d0f45","#46216a","#443983","#3b528b","#31688e","#28788e","#21918c","#22a884","#35b779","#6ccd5a","#a5db36","#d2e21b","#fde725"];
+const ELSEWHERE = "Not on a line of this file: other files, starting up, or work the language does by itself, such as clearing memory.";
+const byId = (id) => document.getElementById(id);
+const versions = DATA.versions, last = versions.length - 1, base = Math.max(0, last - 1);
+let mode = versions.some((v) => "cpu" in v.total) ? "cpu" : "mem";
+byId("bill").value = DATA.bill ?? "";
+byId("title").textContent = DATA.path;
+
+// Commits often share a subject, such as "Update app.py". Then the id tells them apart.
+function nameOf(version) {
+  const isShared = versions.filter((v) => v.subject === version.subject).length > 1;
+  return isShared ? `"${version.subject}" (${version.label})` : `"${version.subject}"`;
+}
+byId("billVersion").textContent = nameOf(versions[base]);
+
+let replaying = false;     // the replay is open
+let playing = false;       // and moving by itself
+let shownVersion = 0;      // the commit the replay is showing
+let replayVersions = [];   // the commits measured in this mode
+let showVersion = null;    // updates the replay to shownVersion
+let nextStep = null;       // timer
+
+function format(value) {
+  if (mode === "dollars") return "$" + value.toLocaleString("en-US", {minimumFractionDigits: value < 10 ? 2 : 0, maximumFractionDigits: value < 10 ? 2 : 0});
+  if (mode === "mem") return value >= 1048576 ? (value / 1048576).toFixed(1) + " MB" : Math.round(value / 1024) + " KB";
+  return value >= 1 ? value.toFixed(2) + " s" : Math.round(value * 1000) + " ms";
+}
+function mix(from, to, amount) {
+  const part = (hex, at) => parseInt(hex.slice(at, at + 2), 16);
+  return "rgb(" + [1, 3, 5].map((at) => Math.round(part(from, at) + (part(to, at) - part(from, at)) * amount)).join(",") + ")";
+}
+function inkOn(color) {
+  const rgb = color.startsWith("#") ? [1, 3, 5].map((at) => parseInt(color.slice(at, at + 2), 16)) : color.match(/\d+/g).map(Number);
+  const [r, g, b] = rgb.map((c) => (c / 255) <= 0.04045 ? c / 255 / 12.92 : ((c / 255 + 0.055) / 1.055) ** 2.4);
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.18 ? "#0b0b0b" : "#ffffff";
+}
+function paint(cell, color) { cell.style.background = color; cell.style.color = inkOn(color); }
+function add(parent, tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  parent.append(node);
+  return node;
+}
+function addCode(tr, code) {
+  const cell = add(tr, "td", "code");
+  const text = code.trimStart();
+  add(cell, "span", "indent", code.slice(0, code.length - text.length)); // narrower on small screens
+  cell.append(text);
+  cell.title = code.trim();
+}
+function draw() {
+  const kind = mode === "mem" ? "mem" : "cpu";
+  const bill = Number(byId("bill").value);
+  const baseTotal = versions[base].total.cpu;
+  const rate = mode === "dollars" ? (baseTotal && bill > 0 ? bill / baseTotal : null) : 1;
+  document.querySelectorAll("[data-mode]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.mode === mode));
+  byId("billBox").style.display = mode === "dollars" ? "" : "none";
+  const table = byId("table");
+  table.replaceChildren();
+  table.className = "";
+  byId("player").hidden = true;
+  byId("replay").hidden = true;
+  replayVersions = [];
+  byId("summary").textContent = "";
+  byId("note").textContent = "";
+  if (rate === null) { add(add(table, "tr"), "td", "code message", baseTotal ? "Enter a monthly bill to see dollars." : `CPU was not measured for ${versions[base].label}.`); return; }
+
+  if (!versions.some((v) => kind in v.total)) {
+    add(add(table, "tr"), "td", "code message", kind === "mem" ? "Memory was not measured. Run it again with --mem." : "CPU was not measured.");
+    return;
+  }
+
+  const totals = versions.map((v) => kind in v.total ? v.total[kind] * rate : null);
+  const costs = DATA.rows.map((row) => row[kind].map((c) => c === null ? null : c * rate));
+  const highest = Math.max(1e-9, ...costs.flat().filter((c) => c !== null));
+  const heaviest = versions.map((_, at) => Math.max(...costs.map((c) => c[at] ?? 0)));
+  const compared = last > 0 && totals[last] !== null && totals[last - 1] !== null;
+  const changes = costs.map((c) => (c[last] ?? 0) - (c[last - 1] ?? 0));
+  const biggestChange = Math.max(1e-9, ...changes.map(Math.abs));
+  const threshold = compared ? 0.05 * Math.max(totals[last], totals[last - 1]) : Infinity;
+
+  const isHot = (rowCosts) => rowCosts.some((c, at) => c !== null && c >= 0.05 * totals[at] && c > 0);
+  const colorOf = (cost) => RAMP[Math.round(Math.sqrt(cost / highest) * (RAMP.length - 1))]; // square root keeps small costs distinguishable from zero
+
+  byId("ramp").style.background = `linear-gradient(90deg, ${RAMP.join(",")})`;
+  byId("changeKey").textContent = last > 0 ? `▲ red costs more, ▼ blue costs less than the commit before` : "";
+  byId("note").textContent = mode === "dollars"
+    ? `Estimate: assumes your bill follows CPU time, and traffic stays the same as when ${nameOf(versions[base])} cost $${bill}.`
+    : mode === "mem" ? "Memory each line was holding at the highest point seen." : "CPU time for one run. Small differences between runs are noise.";
+
+  replayVersions = versions.map((_, at) => at).filter((at) => totals[at] !== null);
+  byId("replay").hidden = replayVersions.length < 2;
+  if (replaying && replayVersions.length > 1) {
+    drawReplay(table, {costs, totals, heaviest, highest, isHot, colorOf});
+    return;
+  }
+
+  const head = add(add(table, "thead"), "tr");
+  add(head, "th", "number", "");
+  add(head, "th", "code", "Line of code");
+  versions.forEach((v) => add(add(head, "th", "", v.subject), "small", "", [v.author, v.label].filter(Boolean).join(" · ")));
+  if (last > 0) add(add(head, "th", "", "Change"), "small", "", "latest commit");
+
+  const body = add(table, "tbody");
+  DATA.rows.forEach((row, rowIndex) => {
+    const rowCosts = costs[rowIndex];
+    if (byId("hot").checked && !isHot(rowCosts)) return;
+    const tr = add(body, "tr", row.number === null ? "removed" : "");
+    add(tr, "td", "number", row.number ?? "–");
+    addCode(tr, row.code);
+    rowCosts.forEach((cost, at) => {
+      if (totals[at] === null) { add(tr, "td", "cell", "–").title = "Not measured for this commit"; return; }
+      if (cost === null) { add(tr, "td", "cell absent"); return; }
+      const cell = add(tr, "td", "cell");
+      const isHeaviest = cost > 0 && cost === heaviest[at];
+      cell.textContent = (isHeaviest ? "★ " : "") + (cost > 0 ? format(cost) : "0");
+      if (isHeaviest) cell.classList.add("heaviest");
+      paint(cell, colorOf(cost));
+      const percent = Math.round(cost / (totals[at] || 1) * 100);
+      cell.dataset.tip = `${format(cost)}, ${percent}% of ${nameOf(versions[at])}. Line by ${row.owner}.`;
+      cell.tabIndex = 0;
+    });
+    if (last > 0) {
+      const cell = add(tr, "td", "cell");
+      const change = changes[rowIndex];
+      if (compared && Math.abs(change) >= threshold) {
+        cell.textContent = (change > 0 ? "▲ " : "▼ ") + format(Math.abs(change));
+        const strength = 0.25 + 0.75 * Math.abs(change) / biggestChange;
+        paint(cell, mix("#383838", change > 0 ? "#dc3c3d" : "#257de0", strength));
+      }
+    }
+  });
+  const footer = add(table, "tfoot");
+  const elsewhere = totals.map((t, at) => t === null ? null : Math.max(0, t - costs.reduce((sum, c) => sum + (c[at] ?? 0), 0)));
+  if (elsewhere.some((cost, at) => cost > 0.05 * totals[at])) {
+    const tr = add(footer, "tr", "elsewhere");
+    add(tr, "td", "");
+    add(tr, "td", "code", "Elsewhere").title = ELSEWHERE;
+    elsewhere.forEach((cost) => {
+      const cell = add(tr, "td", "", cost === null ? "–" : format(cost).replace(/^0 (ms|KB)$/, "0"));
+      cell.dataset.tip = ELSEWHERE;
+      cell.tabIndex = 0;
+    });
+    if (last > 0) add(tr, "td", "");
+  }
+  const foot = add(footer, "tr");
+  add(foot, "td", "");
+  add(foot, "td", "code", "Whole run");
+  totals.forEach((t, at) => add(foot, "td", "", t === null ? "–" : format(t)));
+  if (last > 0) {
+    const change = compared ? totals[last] - totals[last - 1] : null;
+    add(foot, "td", "", change === null ? "–" : (change > 0 ? "▲ " : "▼ ") + format(Math.abs(change)));
+  }
+  if (compared) {
+    const percent = Math.round((totals[last] / totals[last - 1] - 1) * 100);
+    const word = percent > 0 ? "more" : "less";
+    byId("summary").textContent = Math.abs(percent) < 3 ? `${nameOf(versions[last])} costs about the same as ${nameOf(versions[last - 1])}.`
+      : `${nameOf(versions[last])} costs ${Math.abs(percent)}% ${word} than ${nameOf(versions[last - 1])}: ${format(totals[last - 1])} → ${format(totals[last])}${mode === "dollars" ? " a month" : ""}.`;
+  }
+}
+
+// One column of heat that changes from commit to commit. Only colors and bar lengths
+// move gradually. Numbers switch at once, so every number shown was measured.
+function drawReplay(table, {costs, totals, heaviest, highest, isHot, colorOf}) {
+  table.className = "replay";
+  byId("player").hidden = false;
+  if (!replayVersions.includes(shownVersion)) shownVersion = replayVersions[0];
+
+  const head = add(add(table, "thead"), "tr");
+  add(head, "th", "number", "");
+  add(head, "th", "code", "Line of code");
+  add(head, "th", "", "Cost");
+  add(head, "th", "bar", "");
+  add(add(head, "th", "change", "Change"), "small", "", "from the one before");
+  const body = add(table, "tbody");
+  const lines = [];
+  DATA.rows.forEach((row, rowIndex) => {
+    if (byId("hot").checked && !isHot(costs[rowIndex])) return;
+    const tr = add(body, "tr");
+    add(tr, "td", "number", row.number ?? "–");
+    addCode(tr, row.code);
+    const cell = add(tr, "td", "cell");
+    const bar = add(add(tr, "td", "bar"), "i");
+    const changeCell = add(tr, "td", "cell change");
+    lines.push({row, tr, cell, bar, changeCell, costs: costs[rowIndex]});
+  });
+
+  const highestTotal = Math.max(1e-9, ...replayVersions.map((at) => totals[at]));
+  byId("totals").replaceChildren();
+  const totalBars = replayVersions.map((at) => {
+    const bar = add(byId("totals"), "i");
+    bar.style.height = Math.max(6, totals[at] / highestTotal * 100) + "%";
+    return bar;
+  });
+  byId("position").max = replayVersions.length - 1;
+  byId("position").style.setProperty("--commit-width", 100 / replayVersions.length + "%");
+  table.style.setProperty("--move", Math.round(stepLength() * 0.45) + "ms");
+
+  showVersion = () => {
+    const at = shownVersion, position = replayVersions.indexOf(at);
+    const before = position > 0 ? replayVersions[position - 1] : null;
+    const version = versions[at];
+    tip.hidden = true;
+    byId("shownName").textContent = version.subject;
+    byId("shownDetails").textContent = [`${position + 1} of ${replayVersions.length}`, version.author, version.label].filter(Boolean).join(" · ");
+    byId("shownTotal").textContent = format(totals[at]) + (mode === "dollars" ? " a month" : "");
+    const totalChange = before === null ? 0 : totals[at] - totals[before];
+    byId("shownChange").textContent = totalChange === 0 ? "" : (totalChange > 0 ? "▲ " : "▼ ") + format(Math.abs(totalChange));
+    byId("shownChange").style.color = totalChange > 0 ? "#ff7b7b" : "#6aa9f5";
+    totalBars.forEach((bar, index) => bar.classList.toggle("shown", index === position));
+    byId("position").value = position;
+    byId("position").setAttribute("aria-valuetext", `${version.subject}, ${byId("shownTotal").textContent}`);
+
+    const threshold = before === null ? Infinity : 0.05 * Math.max(totals[at], totals[before]);
+    lines.forEach(({row, tr, cell, bar, changeCell, costs: lineCosts}) => {
+      const cost = lineCosts[at];
+      const isMissing = cost === null;
+      const isHeaviest = !isMissing && cost > 0 && cost === heaviest[at];
+      tr.classList.toggle("missing", isMissing);
+      cell.classList.toggle("absent", isMissing);
+      cell.classList.toggle("heaviest", isHeaviest);
+      if (isMissing) {
+        cell.textContent = "";
+        cell.style.background = "";
+        cell.removeAttribute("data-tip");
+        cell.removeAttribute("tabindex");
+      } else {
+        cell.textContent = (isHeaviest ? "★ " : "") + (cost > 0 ? format(cost) : "0");
+        paint(cell, colorOf(cost));
+        const percent = Math.round(cost / (totals[at] || 1) * 100);
+        cell.dataset.tip = `${format(cost)}, ${percent}% of ${nameOf(version)}. Line by ${row.owner}.`;
+        cell.tabIndex = 0;
+      }
+      bar.style.width = (cost ?? 0) / highest * 100 + "%";
+      bar.style.backgroundColor = colorOf(cost ?? 0);
+
+      const change = before === null ? 0 : (cost ?? 0) - (lineCosts[before] ?? 0);
+      const isBigChange = change !== 0 && Math.abs(change) >= threshold;
+      changeCell.textContent = isBigChange ? (change > 0 ? "▲ " : "▼ ") + format(Math.abs(change)) : "";
+      if (isBigChange) paint(changeCell, change > 0 ? "#dc3c3d" : "#257de0");
+      else changeCell.style.background = "";
+    });
+  };
+  showVersion();
+}
+function stepLength() {
+  // A long history plays faster, so that it still ends within about 20 seconds.
+  return Math.max(200, Math.min(1500, 20000 / replayVersions.length));
+}
+function setPlaying(value) {
+  playing = value;
+  clearTimeout(nextStep);
+  byId("play").textContent = playing ? "❚❚ Pause" : "▶ Play";
+  if (playing) nextStep = setTimeout(playNext, stepLength());
+}
+function playNext() {
+  const position = replayVersions.indexOf(shownVersion);
+  const lastPosition = replayVersions.length - 1;
+  if (byId("player").hidden || position >= lastPosition) { setPlaying(false); return; }
+  shownVersion = replayVersions[position + 1];
+  showVersion();
+  setPlaying(position + 1 < lastPosition);
+}
+function startFromFirst() {
+  shownVersion = replayVersions[0];
+  showVersion();
+  setPlaying(true);
+}
+function setReplaying(value) {
+  replaying = value;
+  byId("replay").textContent = replaying ? "Back to heatmap" : "▶ Replay";
+  setPlaying(false);
+  draw();
+  const scroller = document.querySelector(".scroll");
+  scroller.scrollLeft = replaying ? 0 : 1e6; // newest commit first on small screens
+  if (replaying) startFromFirst();
+}
+const tip = byId("tip");
+function showTip(event) {
+  const cell = event.target.closest?.("[data-tip]");
+  tip.hidden = !cell;
+  if (!cell) return;
+  tip.textContent = cell.dataset.tip;
+  const box = cell.getBoundingClientRect();
+  tip.style.left = Math.max(8, Math.min(box.left, innerWidth - tip.offsetWidth - 8)) + "px";
+  const below = box.bottom + 6;
+  tip.style.top = (below + tip.offsetHeight > innerHeight ? box.top - tip.offsetHeight - 6 : below) + "px";
+}
+document.addEventListener("pointerover", showTip);
+document.addEventListener("focusin", showTip);
+document.addEventListener("scroll", () => { tip.hidden = true; }, true);
+document.querySelectorAll("[data-mode]").forEach((b) => b.addEventListener("click", () => { mode = b.dataset.mode; draw(); }));
+byId("bill").addEventListener("input", draw);
+byId("hot").addEventListener("change", draw);
+byId("replay").addEventListener("click", () => setReplaying(!replaying));
+byId("play").addEventListener("click", () => {
+  const isAtEnd = shownVersion === replayVersions[replayVersions.length - 1];
+  if (playing) setPlaying(false);
+  else if (isAtEnd) startFromFirst();
+  else setPlaying(true);
+});
+byId("position").addEventListener("input", () => {
+  setPlaying(false);
+  shownVersion = replayVersions[Number(byId("position").value)];
+  showVersion();
+});
+setReplaying(false);
+</script>
+</html>
+'''
+
+
+def main():
+    arguments = sys.argv[1:]
+    if not arguments or arguments[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+    elif arguments[0] == "--version":
+        print(f"git burn {VERSION}")
+    elif arguments[0] == "run":
+        command_run(arguments[1:])
+    elif arguments[0] == "top":
+        command_top(arguments[1:])
+    elif arguments[0] == "backfill":
+        command_backfill(arguments[1:])
+    elif arguments[0] == "map":
+        command_map(arguments[1:])
+    else:
+        command_show(arguments)
+
+
+if __name__ == "__main__":
+    main()

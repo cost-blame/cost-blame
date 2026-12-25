@@ -1,0 +1,770 @@
+"""Run with: python3 -m unittest -v"""
+import json
+import os
+import signal
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "git-burn")
+
+
+class RepoTest(unittest.TestCase):
+    """Gives each test its own empty repo."""
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.shell("git", "init", "-q")
+
+    def shell(self, *command):
+        return subprocess.run(command, cwd=self.folder.name, capture_output=True, text=True)
+
+    def burn(self, *arguments):
+        return self.shell(sys.executable, TOOL, *arguments)
+
+    def write(self, name, text, commit=True):
+        with open(os.path.join(self.folder.name, name), "w") as output:
+            output.write(text)
+        if commit:
+            self.shell("git", "add", name)
+            self.shell("git", "-c", "user.name=Ana", "-c", "user.email=a@example.com",
+                       "commit", "-qm", "add")
+
+    def profile(self, kind):
+        with open(os.path.join(self.folder.name, ".git", "burn", kind + ".json")) as source:
+            return json.load(source)
+
+    def map_data(self, name):
+        with open(os.path.join(self.folder.name, name + ".burn.html")) as source:
+            page = source.read()
+        self.assertEqual(page.count("</script>"), 1)
+        return json.loads(page.split("const DATA = ")[1].split(";\nconst RAMP")[0])
+
+
+class GitBurnTest(RepoTest):
+    def test_cpu_matches_the_clock_for_python_and_c_code(self):
+        self.write("work.py", (
+            "import hashlib, json, time\n"
+            "data = b'x' * 60_000_000\n"
+            "a = time.process_time()\n"
+            "for _ in range(12): hashlib.sha256(data).digest()\n"
+            "b = time.process_time()\n"
+            "for n in range(12_000_000): n * n\n"
+            "c = time.process_time()\n"
+            "json.dump([b - a, c - b], open('truth.json', 'w'))\n"))
+        self.assertEqual(self.burn("run", "work.py").returncode, 0)
+        with open(os.path.join(self.folder.name, "truth.json")) as source:
+            hashing, looping = json.load(source)
+        lines = self.profile("cpu")["files"]["work.py"]["lines"]
+        self.assertAlmostEqual(lines["4"] / hashing, 1, delta=0.1)
+        # The script's own clock includes the overhead of git burn, which the result leaves out.
+        self.assertAlmostEqual(lines["6"] / looping, 0.95, delta=0.12)
+
+    def test_blames_the_slow_line_and_not_the_end_of_the_loop(self):
+        self.write("work.py", (
+            "import json, hashlib\n"
+            "numbers = list(range(3000))\n"
+            "order = {'id': 1, 'total': 3}\n"
+            "for n in range(15_000):\n"
+            "    found = 2999 in numbers\n"
+            "    n = n + 1\n"
+            "    size = len(numbers)\n"
+            "for n in range(60_000):\n"
+            "    body = json.dumps(order, indent=2)\n"
+            "    n = hashlib.sha256(body.encode()).hexdigest()\n"))
+        self.burn("run", "work.py")
+        lines = self.profile("cpu")["files"]["work.py"]["lines"]
+        first_loop = [lines.get(number, 0) for number in "4567"]
+        self.assertGreater(lines["5"] / sum(first_loop), 0.9, lines)
+        self.assertGreater(lines["9"], 2 * lines["10"], lines)
+
+    def test_functions_called_in_a_loop(self):
+        self.write("work.py", (
+            "numbers = list(range(1000))\n"
+            "def work(n):\n"
+            "    found = 999 in numbers\n"
+            "    return n + 1\n"
+            "for n in range(40_000):\n"
+            "    work(n)\n"))
+        self.burn("run", "work.py")
+        lines = self.profile("cpu")["files"]["work.py"]["lines"]
+        self.assertGreater(lines["3"] / sum(lines.values()), 0.85, lines)
+
+    def test_waiting_and_other_tracers(self):
+        self.write("work.py", (
+            "import sys, time\n"
+            "for n in range(40):\n"
+            "    sum(range(300_000))\n"
+            "    time.sleep(0.005)\n"
+            "def tracer(*_): return tracer\n"
+            "sys.settrace(tracer)\n"
+            "for n in range(200_000): n * n\n"
+            "assert sys.gettrace() is tracer\n"))
+        result = self.burn("run", "work.py")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = self.profile("cpu")["files"]["work.py"]["lines"]
+        self.assertGreater(lines["3"], 10 * lines.get("4", 0), lines)  # line 4 only waits
+
+    def test_memory_finds_the_lines_holding_it(self):
+        self.write("work.py", (
+            "import time\n"
+            "small = bytearray(20 * 1024 * 1024)\n"
+            "large = bytearray(60 * 1024 * 1024)\n"
+            "time.sleep(0.2)\n"))
+        self.burn("run", "--mem", "work.py")
+        lines = self.profile("mem")["files"]["work.py"]["lines"]
+        self.assertAlmostEqual(lines["2"] / 1024 / 1024, 20, delta=0.5)
+        self.assertAlmostEqual(lines["3"] / 1024 / 1024, 60, delta=0.5)
+
+    def test_memory_that_is_freed_again_is_caught_or_reported(self):
+        self.write("work.py", (
+            "import time\n"
+            "big = bytearray(40 * 1024 * 1024)\n"
+            "time.sleep(0.2)\n"
+            "del big\n"
+            "time.sleep(0.2)\n"))
+        self.burn("run", "--mem", "work.py")
+        self.assertAlmostEqual(self.profile("mem")["total"] / 1024 / 1024, 40, delta=1)
+        self.write("work.py", "len(bytearray(40 * 1024 * 1024))\n")
+        result = self.burn("run", "--mem", "work.py")
+        self.assertIn("missed a short spike to 40", result.stderr)
+
+    def test_dollars_add_up_to_the_bill(self):
+        self.write("work.py", "for n in range(5_000_000): n * n\n")
+        self.burn("run", "work.py")
+        output = self.burn("work.py", "--dollars", "--bill", "400").stdout
+        self.assertIn("of $400.00 a month", output)
+        self.assertIn("Ana", output)
+
+    def test_refuses_when_file_changed(self):
+        self.write("work.py", "for n in range(3_000_000): n * n\n")
+        self.burn("run", "work.py")
+        self.write("work.py", "# new\nfor n in range(3_000_000): n * n\n", commit=False)
+        result = self.burn("work.py")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("changed since", result.stderr)
+
+    def test_script_arguments_exit_code_and_untracked_file(self):
+        self.write("work.py", (
+            "import sys\n"
+            "for n in range(3_000_000): n * n\n"
+            "sys.exit(int(sys.argv[1]))\n"), commit=False)
+        self.assertEqual(self.burn("run", "work.py", "7").returncode, 7)
+        self.assertIn("untracked", self.burn("work.py").stdout)
+
+    def test_script_that_uses_almost_no_cpu(self):
+        self.write("work.py", "print('hi')\n")
+        self.assertEqual(self.burn("run", "work.py").returncode, 0)
+        for command in (["work.py"], ["top"], ["top", "--dollars", "--bill", "5"]):
+            self.assertNotIn("Traceback", self.burn(*command).stderr)
+
+    def test_map_lines_up_versions_and_keeps_removed_lines(self):
+        self.write("work.py", "a = 1\nfor n in range(3_000_000): n * n\nb = 2\n")
+        self.burn("run", "work.py")
+        self.write("work.py", "new = 0\na = 1\nfor n in range(1_000_000): n + n  # </script>\nb = 2\n")
+        self.burn("run", "work.py")
+        result = self.burn("map", "work.py")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = self.map_data("work.py")
+        self.assertEqual([row["number"] for row in data["rows"]], [1, 2, None, 3, 4])
+        self.assertEqual(data["rows"][2]["code"], "for n in range(3_000_000): n * n")
+        self.assertGreater(data["rows"][2]["cpu"][0], 0)
+        self.assertIsNone(data["rows"][2]["cpu"][1])
+        self.assertGreater(data["rows"][3]["cpu"][1], 0)
+
+    def test_script_that_changes_folder(self):
+        self.write("work.py", "import os\nos.chdir('/')\nfor n in range(1_000_000): n * n\n")
+        result = self.burn("run", "work.py")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.burn("map", "work.py").returncode, 0)
+
+    def test_page_break_characters_do_not_shift_lines(self):
+        self.write("work.py", "a = 1\n\f\nfor n in range(1_000_000): n * n\n")
+        self.burn("run", "work.py")
+        self.assertEqual(self.burn("work.py").returncode, 0)
+        self.burn("map", "work.py")
+        costs = [row["cpu"][0] for row in self.map_data("work.py")["rows"]]
+        self.assertEqual(len(costs), 3)
+        self.assertGreater(costs[2], 0)
+
+
+class BackfillTest(RepoTest):
+    LOOP = "for n in range(500_000): n * n\n"
+
+    def backfill(self, *arguments):
+        return self.burn("backfill", *arguments)
+
+    def assert_cleaned_up(self, before):
+        self.assertEqual(self.state(), before)
+        worktrees = self.shell("git", "worktree", "list", "--porcelain").stdout
+        self.assertEqual(worktrees.count("worktree "), 1, worktrees)
+        self.assertEqual(os.listdir(self.temporary), [])
+
+    def state(self):
+        """Everything backfill must not change: files, branch and staged edits."""
+        contents = {}
+        for name in os.listdir(self.folder.name):
+            if name != ".git" and not name.endswith(".burn.html"):
+                with open(os.path.join(self.folder.name, name)) as source:
+                    contents[name] = source.read()
+        head = self.shell("git", "rev-parse", "--symbolic-full-name", "HEAD").stdout
+        staged = self.shell("git", "diff", "--cached").stdout
+        return contents, head, staged
+
+    def setUp(self):
+        super().setUp()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.temporary = folder.name
+
+    def shell(self, *command):
+        environment = {**os.environ, "TMPDIR": getattr(self, "temporary", tempfile.gettempdir())}
+        return subprocess.run(command, cwd=self.folder.name, capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, env=environment)
+
+    def test_measures_each_commit_and_leaves_the_checkout_alone(self):
+        self.write("work.py", self.LOOP)
+        self.write("work.py", "import sys\n" + self.LOOP)
+        self.write("work.py", "import sys\n" + self.LOOP + "print(sys.argv[1])\n")
+        self.write("staged.txt", "staged", commit=False)
+        self.shell("git", "add", "staged.txt")
+        self.write("work.py", "unfinished edit", commit=False)
+        before = self.state()
+        result = self.backfill("3", "--yes", "--bill", "400", "work.py", "hello")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("uncommitted edits are not included", result.stdout)
+        self.assertIn("work.py.burn.html", result.stdout)
+        data = self.map_data("work.py")
+        commits = self.shell("git", "log", "--reverse", "--format=%h", "--abbrev=7").stdout.split()
+        self.assertEqual([version["label"] for version in data["versions"]], commits)
+        self.assertEqual([row["code"] for row in data["rows"]],
+                         ["import sys", self.LOOP.strip(), "print(sys.argv[1])"])
+        self.assertTrue(all(cost > 0 for cost in data["rows"][1]["cpu"]))
+        self.assertEqual(data["bill"], 400)
+        self.assert_cleaned_up(before)
+
+    def test_skips_commits_that_fail_or_lack_the_script(self):
+        self.write("readme.txt", "no script yet")
+        self.write("work.py", self.LOOP)
+        self.write("work.py", self.LOOP + "raise ValueError('broken here')\n")
+        self.write("work.py", self.LOOP + "print('fixed')\n")
+        before = self.state()
+        result = self.backfill("10", "--yes", "work.py")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("skipped: work.py is not in this commit", result.stdout)
+        self.assertIn("skipped: ValueError: broken here", result.stdout)
+        self.assertIn("such as .env", result.stdout)
+        self.assertEqual(len(self.map_data("work.py")["versions"]), 2)
+        self.assert_cleaned_up(before)
+
+    def test_nothing_measurable(self):
+        self.write("work.py", "open('local-data.txt')\n")
+        self.write("local-data.txt", "not in git", commit=False)
+        before = self.state()
+        result = self.backfill("1", "--yes", "work.py")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FileNotFoundError", result.stdout)
+        self.assertIn("no commit could be measured", result.stderr)
+        self.assert_cleaned_up(before)
+
+    def test_stopping_early_cleans_up(self):
+        heartbeat = os.path.join(self.temporary, "heartbeat")
+        # Its child must be stopped too.
+        self.write("work.py", (
+            "import subprocess\n"
+            f"subprocess.run(['sh', '-c', 'while :; do echo >> {heartbeat}; sleep 0.1; done'])\n"))
+        before = self.state()
+        for stop_signal in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(stop_signal):
+                process = subprocess.Popen(
+                    [sys.executable, TOOL, "backfill", "1", "--yes", "work.py"],
+                    cwd=self.folder.name, env={**os.environ, "TMPDIR": self.temporary},
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, start_new_session=True,
+                    # Background jobs ignore Ctrl-C. Undo that if the tests run in one.
+                    preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+                self.addCleanup(process.wait)
+                self.addCleanup(process.kill)
+                deadline = time.time() + 20
+                while not os.path.exists(heartbeat) and time.time() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(os.path.exists(heartbeat))
+                if stop_signal == signal.SIGINT:
+                    os.killpg(process.pid, stop_signal)  # what Ctrl-C does
+                else:
+                    process.send_signal(stop_signal)
+                self.assertEqual(process.wait(timeout=20), 128 + stop_signal)
+                os.remove(heartbeat)
+                time.sleep(0.4)
+                self.assertFalse(os.path.exists(heartbeat), "the program is still running")
+                self.assert_cleaned_up(before)
+
+    def test_refuses_to_run_without_a_yes(self):
+        self.write("work.py", "open('ran.txt', 'w')\n")
+        result = self.backfill("1", "work.py")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--yes", result.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.folder.name, ".git", "burn")))
+
+    def test_refuses_code_from_the_current_checkout(self):
+        # What `pip install -e` does: imports always find today's files.
+        self.write("helper.py", self.LOOP)
+        self.write("work.py", f"import sys\nsys.path.insert(0, {self.folder.name!r})\nimport helper\n")
+        result = self.backfill("1", "--yes", "work.py")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("loaded helper.py from your current checkout", result.stdout)
+
+    def test_draws_the_most_expensive_file_even_before_it_existed(self):
+        self.write("work.py", "print('start')\n")
+        self.write("helper.py", self.LOOP)
+        self.write("work.py", "import helper\n")
+        result = self.backfill("3", "--yes", "work.py")
+        self.assertIn("Drawing helper.py, the most expensive file", result.stdout, result.stderr)
+        costs = self.map_data("helper.py")["rows"][0]["cpu"]
+        self.assertEqual(costs[:2], [None, 0])
+        self.assertGreater(costs[2], 0)
+        self.assertEqual(self.backfill("1", "--yes", "--file", "work.py", "work.py").returncode, 0)
+        self.assertEqual(self.map_data("work.py")["rows"][0]["code"], "import helper")
+
+    def test_keeps_todays_script_and_follows_one_file(self):
+        self.write("my lib.py", "def work():\n    for n in range(900_000): n * n\n")
+        self.write("other.txt", "unrelated")
+        self.write("my lib.py", "def work():\n    for n in range(300_000): n * n\n")
+        self.write("other.txt", "unrelated again")
+        self.write("bench.py", (
+            "import runpy\n"
+            "for n in range(300_000): n * n\n"
+            "runpy.run_path('my lib.py')['work']()\n"), commit=False)
+        before = self.state()
+        result = self.backfill("5", "--yes", "bench.py")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("add --keep-script", result.stdout)
+        result = self.backfill("5", "--yes", "--keep-script", "--file", "my lib.py", "bench.py")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        data = self.map_data("my lib.py")
+        self.assertEqual(len(data["versions"]), 2)
+        costs = [row["cpu"] for row in data["rows"] if "range" in row["code"]]
+        self.assertGreater(costs[0][0], costs[1][1])
+        with open(os.path.join(self.folder.name, ".git", "burn", "history.json")) as source:
+            for entry in json.load(source):
+                self.assertNotIn("bench.py", entry["files"])
+        self.assert_cleaned_up(before)
+
+    def test_memory_module_and_hooks(self):
+        hook = os.path.join(self.folder.name, ".git", "hooks", "post-checkout")
+        os.makedirs(os.path.dirname(hook), exist_ok=True)
+        with open(hook, "w") as output:
+            output.write(f"#!/bin/sh\ntouch '{self.temporary}/hook-ran'\n")
+        os.chmod(hook, 0o755)
+        self.write("work.py", "kept = bytearray(20 * 1024 * 1024)\n" + self.LOOP)
+        before = self.state()
+        result = self.backfill("1", "--mem", "--yes", "-m", "work")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        rows = self.map_data("work.py")["rows"]
+        self.assertAlmostEqual(rows[0]["mem"][0] / 1024 / 1024, 20, delta=0.5)
+        self.assertGreater(rows[1]["cpu"][0], 0)
+        self.assert_cleaned_up(before)
+
+    def test_works_from_a_subfolder(self):
+        os.mkdir(os.path.join(self.folder.name, "app"))
+        self.write("app/data.txt", "data")
+        self.write("app/work.py", "open('data.txt')\n" + self.LOOP)
+        result = subprocess.run([sys.executable, TOOL, "backfill", "1", "--yes", "work.py"],
+                                cwd=os.path.join(self.folder.name, "app"),
+                                capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+def needs(program):
+    return unittest.skipUnless(shutil.which(program), f"{program} is not installed")
+
+
+class OtherLanguagesTest(RepoTest):
+    """Each program has a slow line inside a library or loop, next to cheap ones."""
+
+    def write(self, name, text):
+        os.makedirs(os.path.dirname(os.path.join(self.folder.name, name)), exist_ok=True)
+        super().write(name, text, commit=False)
+
+    def commit(self, message):
+        self.shell("git", "add", ".")
+        self.shell("git", "-c", "user.name=Ana", "-c", "user.email=a@example.com",
+                   "commit", "-qm", message)
+
+    def lines_of(self, path):
+        return self.profile("cpu")["files"][path]["lines"]
+
+    def share(self, path, line_number):
+        lines = self.lines_of(path)
+        return lines.get(str(line_number), 0) / sum(lines.values())
+
+    SHOP_JS = (
+        "const { spin } = require('slowlib');\n"
+        "const order = { id: 1 };\n"
+        "let sum = 0;\n"
+        "for (let i = 0; i < 60_000; i++) {\n"
+        "  sum += JSON.stringify(order).length;\n"
+        "  sum += spin(600);\n"
+        "}\n")
+    SLOWLIB = (
+        "\n\nexports.spin = function spin(n) {\n"
+        "  let x = 0;\n"
+        "  for (let i = 0; i < n; i++) x += Math.sqrt(i ^ x);\n"
+        "  return x;\n"
+        "};\n")
+
+    def write_shop_js(self):
+        os.makedirs(os.path.join(self.folder.name, "node_modules", "slowlib"))
+        self.write("node_modules/slowlib/index.js", self.SLOWLIB)
+        self.write("package.json", "{}")
+        self.write(".gitignore", "node_modules/\n")
+        self.write("shop.js", self.SHOP_JS)
+
+    @needs("node")
+    def test_node_bills_a_library_to_the_line_that_called_it(self):
+        self.write_shop_js()
+        result = self.burn("run", "shop.js")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(self.profile("cpu")["files"]), ["shop.js"])
+        self.assertGreater(self.share("shop.js", 6), 0.75, self.lines_of("shop.js"))
+
+    @needs("node")
+    def test_node_does_not_count_waiting(self):
+        self.write("wait.js", (
+            "let sum = 0;\n"
+            "for (let i = 0; i < 3e8; i++) sum += i % 7;\n"
+            "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 700);\n"
+            "require('node:child_process').execFileSync('sleep', ['0.7']);\n"
+            "process.exit(3);\n"))
+        result = self.burn("run", "node", "wait.js")
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertGreater(self.share("wait.js", 2), 0.8, self.lines_of("wait.js"))
+
+    @needs("node")
+    def test_node_names_the_first_line_of_a_long_call(self):
+        self.write("folder 😀/long.js", (
+            "const text = 'a'.repeat(3e6) + 'b';\n"
+            "let found = 0;\n"
+            "for (let i = 0; i < 400; i++) {\n"
+            "  found += text.lastIndexOf(\n"
+            "    'b',\n"
+            "    Number('2999999'));\n"
+            "}\n"))
+        result = self.burn("run", "node", "folder 😀/long.js")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreater(self.share("folder 😀/long.js", 4), 0.8,
+                           self.lines_of("folder 😀/long.js"))
+
+    @needs("node")
+    def test_node_places_nearly_all_of_the_time(self):
+        self.write("util.mjs", (
+            "export function heavy(size) {\n"
+            "  let sum = 0;\n"
+            "  for (let i = 0; i < size; i++) {\n"
+            "    sum += Math.sqrt(i) % 3;\n"
+            "  }\n"
+            "  return sum;\n"
+            "}\n"))
+        self.write("app.mjs", (
+            "import { heavy } from './util.mjs';\n"
+            "let sum = 0;\n"
+            "for (let i = 0; i < 6000; i++) sum += heavy(20_000);\n"))
+        self.write("first.mjs", "")
+        result = self.burn("run", "node", "--import", "./first.mjs", "app.mjs")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        measured = self.profile("cpu")
+        placed = sum(sum(file["lines"].values()) for file in measured["files"].values())
+        self.assertGreater(placed, 0.75 * measured["total"], measured)
+        self.assertGreater(self.share("util.mjs", 4), 0.6, self.lines_of("util.mjs"))
+
+    @needs("node")
+    def test_node_bills_reading_files(self):
+        self.write("read.js", (
+            "const fs = require('fs'), path = require('os').tmpdir() + '/git-burn-test-' + process.pid;\n"
+            "fs.writeFileSync(path, Buffer.alloc(2e7));\n"
+            "for (let i = 0; i < 100; i++) fs.readFileSync(path);\n"
+            "fs.unlinkSync(path);\n"))
+        result = self.burn("run", "node", "read.js")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreater(self.lines_of("read.js")["3"], 0.5 * self.profile("cpu")["total"])
+
+    @needs("node")
+    def test_node_follows_source_maps_to_typescript(self):
+        self.write("shop.ts", "// one\n// two\nlet sum: number = 0;\n\n"
+                              "for (let i = 0; i < 3e8; i++) sum += i % 7;\n")
+        self.write("shop.js", '"use strict";\nlet sum = 0;\n'
+                              "for (let i = 0; i < 3e8; i++) sum += i % 7;\n"
+                              "//# sourceMappingURL=shop.js.map\n")
+        self.write("shop.js.map", json.dumps(
+            {"version": 3, "sources": ["shop.ts"], "names": [], "mappings": ";AAEA;AAEA"}))
+        result = self.burn("run", "node", "shop.js")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreater(self.share("shop.ts", 5), 0.95)
+
+    @needs("node")
+    def test_backfill_node_leaves_installed_packages_alone(self):
+        self.write_shop_js()
+        self.commit("Slow")
+        self.write("shop.js", self.SHOP_JS.replace("spin(600)", "spin(6)"))
+        self.commit("Fast")
+        self.write("shop.js", "require('fs').rmSync('node_modules', { recursive: true });\n"
+                              + self.SHOP_JS)
+        self.commit("Deletes its packages")
+        result = self.burn("backfill", "3", "--yes", "node", "shop.js")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("skipped: Error: Cannot find module 'slowlib'", result.stdout)
+        with open(os.path.join(self.folder.name, "node_modules/slowlib/index.js")) as source:
+            self.assertEqual(source.read(), self.SLOWLIB)
+        versions = self.map_data("shop.js")["versions"]
+        self.assertEqual([version["subject"] for version in versions], ["Slow", "Fast"])
+        self.assertGreater(versions[0]["total"]["cpu"], 2 * versions[1]["total"]["cpu"])
+
+    SHOP_GO = (
+        "package main // shop\n"
+        "\n"
+        "import (\n"
+        '\t"os"\n'
+        '\t"sort"\n'
+        ")\n"
+        "\n"
+        "const text = `\n"
+        "func main() { os.Exit(9) }\n"
+        "`\n"
+        "\n"
+        "func main() {\n"
+        "\ttotal := 0\n"
+        "\tfor i := 0; i < 400; i++ {\n"
+        "\t\tlist := make([]int, 20000)\n"
+        "\t\tfor j := range list { list[j] = (j * 7919) % 20011 }\n"
+        "\t\tsort.Ints(list)\n"
+        "\t\ttotal += list[0] + len(text)\n"
+        "\t}\n"
+        "\tos.Exit(len(os.Args) - 1)\n"
+        "}\n")
+
+    @needs("go")
+    def test_go(self):
+        self.write("go.mod", "module example.com/shop\n\ngo 1.21\n")
+        self.write("main.go", self.SHOP_GO)
+        self.commit("Sort")
+        self.write("main.go", self.SHOP_GO.replace("\t\tsort.Ints(list)\n", "\t\tsort.Ints(list[:9])\n"))
+        self.commit("Sort less")
+        result = self.burn("run", "go", "run", ".", "one", "two")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        result = self.burn("backfill", "2", "--yes", "go", "run", ".")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.shell("git", "status", "--porcelain").stdout,
+                         "?? main.go.burn.html\n")
+        slowest = max(self.map_data("main.go")["rows"], key=lambda row: row["cpu"][0] or 0)
+        self.assertIn("sort.Ints(list)", slowest["code"])
+
+    @needs("go")
+    def test_go_counts_work_before_main_and_ignores_trimpath(self):
+        self.write("go.mod", "module shop\n\ngo 1.21\n")
+        self.write("main.go", (
+            "package main\n\nimport \"os\"\n\nvar early = spin(600_000_000)\n\n"
+            "func spin(size int) int {\n\tsum := 0\n\tfor n := 0; n < size; n++ {\n"
+            "\t\tsum += n % 7\n\t}\n\treturn sum\n}\n\n"
+            "func main() {\n\tif early+spin(300_000_000) == 0 {\n\t\tos.Exit(1)\n\t}\n}\n"))
+        result = self.burn("run", "go", "run", "-trimpath", ".")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        placed = sum(self.lines_of("main.go").values())
+        self.assertGreater(placed, 0)
+        self.assertGreater(self.profile("cpu")["total"], 1.8 * placed)
+        self.assertIn("not on a line of your files", result.stderr)
+
+    @needs("go")
+    def test_go_benchmarks_need_a_fixed_amount_of_work(self):
+        self.write("go.mod", "module example.com/shop\n\ngo 1.21\n")
+        self.write("shop_test.go", (
+            "package shop\n\n"
+            'import (\n\t"sort"\n\t"testing"\n)\n\n'
+            "func BenchmarkSort(b *testing.B) {\n"
+            "\tfor i := 0; i < b.N; i++ {\n"
+            "\t\tlist := make([]int, 20000)\n"
+            "\t\tfor j := range list { list[j] = (j * 7919) % 20011 }\n"
+            "\t\tsort.Ints(list)\n"
+            "\t}\n"
+            "}\n"))
+        result = self.burn("run", "go", "test", "-bench=.")
+        self.assertIn("-benchtime=", result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        result = self.burn("run", "go", "test", "-bench=.", "-benchtime=300x")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreater(self.share("shop_test.go", 12), 0.7)
+
+    @needs("cargo")
+    def test_rust(self):
+        os.makedirs(os.path.join(self.folder.name, "src"))
+        self.write("Cargo.toml", '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n'
+                                 "[profile.release]\nstrip = true\n")
+        self.write("src/main.rs", (
+            "fn work() -> u64 {\n"
+            "    let mut total = 0;\n"
+            "    for i in 0..600u64 {\n"
+            "        let mut list: Vec<u64> = (0..20_000).map(|n| (n * 7919 + i) % 20_011).collect();\n"
+            "        list.sort();\n"
+            "        total += list[0];\n"
+            "    }\n"
+            "    total\n"
+            "}\n"
+            "fn main() {\n"
+            "    let other = std::thread::spawn(work);\n"
+            "    std::thread::sleep(std::time::Duration::from_millis(700));\n"
+            "    let total = work() + other.join().unwrap();\n"
+            "    std::process::exit((total > 0) as i32 + 4);\n"
+            "}\n"))
+        result = self.burn("run", "cargo", "run")
+        self.assertIn(result.returncode, (4, 5), result.stderr)
+        self.assertGreater(self.share("src/main.rs", 5), 0.6, self.lines_of("src/main.rs"))
+        self.assertLess(self.lines_of("src/main.rs").get("12", 0), 0.02)
+        self.assertEqual(self.shell("git", "status", "--porcelain").stdout,
+                         "?? Cargo.toml\n?? src/\n")
+
+
+class SafetyTest(RepoTest):
+    """Backfill must run the commit's code, and must not change anything of the user's."""
+
+    COMMAND = ["backfill", "2", "--yes"]
+
+    def commit(self, message):
+        self.shell("git", "add", ".")
+        self.shell("git", "-c", "user.name=Ana", "-c", "user.email=a@example.com",
+                   "commit", "-qm", message)
+
+    def write(self, name, text):
+        os.makedirs(os.path.dirname(os.path.join(self.folder.name, name)), exist_ok=True)
+        super().write(name, text, commit=False)
+
+    def read(self, name):
+        with open(os.path.join(self.folder.name, name)) as source:
+            return source.read()
+
+    def seen(self):
+        """What the programs reported, through a file outside the repo."""
+        with open(self.report) as source:
+            return source.read().split()
+
+    def setUp(self):
+        super().setUp()
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        self.outside = outside.name
+        self.report = os.path.join(self.outside, "report.txt")
+
+    def test_staged_changes_survive_git_variables(self):
+        self.write("app.py", "for n in range(300_000): n * n\n")
+        self.commit("One")
+        self.write("app.py", "for n in range(400_000): n * n\n")
+        self.commit("Two")
+        self.write("new.py", "1\n")
+        self.shell("git", "add", "new.py")
+        index = os.path.join(self.folder.name, ".git", "index")
+        result = subprocess.run(
+            [sys.executable, TOOL, *self.COMMAND, "app.py"], cwd=self.folder.name,
+            capture_output=True, text=True, env={**os.environ, "GIT_INDEX_FILE": index})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("A  new.py", self.shell("git", "status", "--porcelain").stdout)
+
+    def test_keep_script_does_not_write_through_a_link(self):
+        precious = os.path.join(self.outside, "precious.py")
+        with open(precious, "w") as output:
+            output.write("PRECIOUS = 1\n")
+        os.symlink(precious, os.path.join(self.folder.name, "bench.py"))
+        self.write("app.py", "for n in range(300_000): n * n\n")
+        self.commit("One")
+        os.remove(os.path.join(self.folder.name, "bench.py"))
+        self.write("bench.py", "import app\n")
+        self.commit("Two")
+        result = self.burn(*self.COMMAND, "--keep-script", "bench.py")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with open(precious) as source:
+            self.assertEqual(source.read(), "PRECIOUS = 1\n")
+
+    def test_an_earlier_result_is_not_shown_as_new(self):
+        self.write("app.py", (
+            "import os, sys\n"
+            "for n in range(500_000): n * n\n"
+            "if len(sys.argv) > 1: os._exit(0)\n"))
+        self.commit("One")
+        self.assertEqual(self.burn("backfill", "1", "--yes", "app.py").returncode, 0)
+        result = self.burn("backfill", "1", "--yes", "app.py", "quit")
+        self.assertIn("it ended before it could be measured", result.stdout)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_the_current_folder_variable_points_at_the_copy(self):
+        self.write("app.py", (
+            "import os\n"
+            "for n in range(300_000): n * n\n"
+            "open(os.path.join(os.environ['PWD'], 'written.txt'), 'w')\n"))
+        self.commit("One")
+        result = self.burn("backfill", "1", "--yes", "app.py")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.folder.name, "written.txt")))
+
+    def test_vendored_code_of_today_is_refused(self):
+        self.write("vendor/shop.py", "1\n")
+        self.write("app.py", "import shop\nfor n in range(300_000): n * n\n")
+        self.commit("One")
+        result = subprocess.run(
+            [sys.executable, TOOL, "backfill", "1", "--yes", "app.py"], cwd=self.folder.name,
+            capture_output=True, text=True,
+            env={**os.environ, "PYTHONPATH": os.path.join(self.folder.name, "vendor")})
+        self.assertIn("from your current checkout", result.stdout)
+
+    @needs("node")
+    def test_node_workspaces_and_packages(self):
+        self.write("package.json", '{"workspaces": ["packages/*"]}')
+        self.write(".gitignore", "node_modules\n")
+        self.write("packages/lib/package.json", '{"name": "lib"}')
+        self.write("node_modules/dep/index.js", "exports.n = 1;\n")
+        os.symlink("../packages/lib", os.path.join(self.folder.name, "node_modules", "lib"))
+        self.write("app.js", (
+            "const fs = require('fs'), dep = require('dep'), lib = require('lib');\n"
+            f"fs.appendFileSync({json.dumps(self.report)}, lib.name + ' ');\n"
+            "for (let i = 0; i < 3e7; i++) dep.n += i % 3;\n"
+            "fs.writeFileSync('node_modules/dep/index.js', 'broken');\n"
+            "fs.writeFileSync('node_modules/lib/index.js', 'broken');\n"))
+        self.write("packages/lib/index.js", "exports.name = 'old';\n")
+        self.commit("One")
+        self.write("packages/lib/index.js", "exports.name = 'new';\n")
+        self.commit("Two")
+        result = self.burn(*self.COMMAND, "app.js")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.seen(), ["old", "new"])
+        self.assertEqual(self.read("packages/lib/index.js"), "exports.name = 'new';\n")
+        self.assertEqual(self.read("node_modules/dep/index.js"), "exports.n = 1;\n")
+
+    @needs("cargo")
+    def test_rust_always_runs_the_right_version(self):
+        def program(name):
+            return (
+                "use std::io::Write;\n"
+                "fn main() {\n"
+                "    let mut file = std::fs::OpenOptions::new().append(true).create(true)\n"
+                f"        .open({json.dumps(self.report)}).unwrap();\n"
+                f'    write!(file, "{name} ").unwrap();\n'
+                "    let mut n = 1u64;\n"
+                "    for i in 0..90_000_000u64 { n = std::hint::black_box(n ^ i); }\n"
+                "}\n")
+        self.write("Cargo.toml", '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n')
+        for name in ("one", "two", "one-again"):
+            self.write("src/main.rs", program(name))
+            self.commit(name)
+        self.write("src/main.rs", program("edited"))
+        manifest = os.path.join(self.folder.name, "Cargo.toml")
+        result = self.burn("backfill", "3", "--yes", "cargo", "run", "--manifest-path", manifest)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = self.burn("run", "cargo", "run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.seen(), ["one", "two", "one-again", "edited"])
+        self.assertIn("src/main.rs", self.profile("cpu")["files"])
+        self.assertFalse(os.path.exists(os.path.join(self.folder.name, "Cargo.lock")))
+
+
+if __name__ == "__main__":
+    unittest.main()
