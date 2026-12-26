@@ -65,6 +65,7 @@ jobs:
       - name: A new terminal finds it, on a computer with nothing set up
         run: |
           export HOME="$(mktemp -d)"
+          if [ -d /etc/skel ]; then cp -R /etc/skel/. "$HOME"; fi  # what a new Linux account has
           for shell in bash zsh; do
             command -v $shell || continue
             for time in first second; do
@@ -72,8 +73,8 @@ jobs:
             done
             SHELL=/bin/$shell PATH=/usr/bin:/bin $shell -i -l -c 'git burn --version'
           done
-          cat "$HOME"/.*rc "$HOME"/.bash_profile 2>/dev/null
-          test "$(cat "$HOME"/.*rc "$HOME"/.bash_profile 2>/dev/null | grep -c 'export PATH')" -le 2
+          # Once in each file, although it was installed twice.
+          ! grep -c "Added by git burn" "$HOME"/.bashrc "$HOME"/.zshrc "$HOME"/.bash_profile 2>/dev/null | grep ':[2-9]'
 
   computer:
     # GitHub's Linux computers run on Azure, so this shows whether a cloud machine is recognized.
