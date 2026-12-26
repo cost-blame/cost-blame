@@ -91,7 +91,7 @@ To check, programs time their own lines, and we compare. The worst miss of any l
 |---|---|---|
 | **Rust** | 1.2 points | 1.4 points |
 | **TypeScript, JavaScript** | 1.8 points | 2.0 points |
-| **Python** | 3.8 points | 2.0 points |
+| **Python** | 4.1 points | 2.0 points |
 | **Go** | 6.9 points | 1.9 points |
 
 So a line that really takes 30% of the time shows as 28% to 32% in most of them. Go loses some
@@ -189,6 +189,15 @@ command. To remove git burn:
 rm -r ~/.local/bin/git-burn ~/.local/share/git-burn
 ```
 
-The second folder is only there if you measured memory. Remove plugins in the app, or with
-`claude plugin uninstall git-burn@git-burn` and `codex plugin remove git-burn@git-burn`. Measurements are
-in `.git/burn` in each repo.
+The second folder is only there if you measured memory. Remove plugins in the app, or with the command for it:
+
+```sh
+claude plugin uninstall git-burn@git-burn
+codex plugin remove git-burn@git-burn
+copilot plugin uninstall git-burn@git-burn
+gemini extensions uninstall git-burn
+```
+
+In VS Code, run **MCP: List Servers**, pick git-burn and remove it. In Cursor, delete `git-burn` from
+`~/.cursor/mcp.json`. Your chosen machine is in git's settings
+(`git config --global --unset burn.machine`), and measurements are in `.git/burn` in each repo.

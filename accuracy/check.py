@@ -25,6 +25,9 @@ PROGRAMS = {
 
 def check(language):
     files, command = PROGRAMS[language]
+    if command[0] != "bench.py" and not shutil.which(command[0]):
+        print(f"\n{language}: skipped, {command[0]} is not installed.")
+        return
     with tempfile.TemporaryDirectory() as folder:
         for name in files:
             os.makedirs(os.path.dirname(os.path.join(folder, name)), exist_ok=True)

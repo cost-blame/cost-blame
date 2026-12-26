@@ -8,7 +8,7 @@
 - It runs a commit again before naming it as the biggest rise.
 - The heatmap shows in the terminal, and as a web page.
 - `git burn compare`: says whether an edit really made the program cheaper.
-- A plugin for Claude and Codex, with a skill that measures first and proves the result.
+- Plugins for Claude, Codex and GitHub Copilot, and a Gemini extension, with a skill that measures first and proves the result.
 - It asks once which machine your code runs on, and uses it for every dollar figure.
 - `git burn setup`: adds it to Claude, Codex, GitHub Copilot, Gemini, VS Code and Cursor.
 - A GitHub Action that says on a pull request whether the program got more expensive, and on which line.
