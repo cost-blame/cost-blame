@@ -31,24 +31,29 @@ main() {
 add_to_path() {
   line="export PATH=\"$folder:\$PATH\""
   case "${SHELL:-}" in
-    */zsh) settings="${ZDOTDIR:-$HOME}/.zshrc" ;;
-    */bash) settings="$HOME/.bashrc"
-            if [ "$(uname)" = Darwin ]; then
-              settings="$HOME/.bash_profile"
-              # Bash skips .profile once there is a .bash_profile, so do not create one next to it.
-              if [ ! -f "$settings" ] && [ -f "$HOME/.profile" ]; then settings="$HOME/.profile"; fi
-            fi ;;
-    */fish) settings="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/git-burn.fish"
-            line="fish_add_path \"$folder\""
-            mkdir -p "$(dirname "$settings")" ;;
-    *) settings="$HOME/.profile" ;;
+    */zsh) add_line "${ZDOTDIR:-$HOME}/.zshrc" ;;
+    */fish)
+      line="fish_add_path \"$folder\""
+      mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d"
+      add_line "${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/git-burn.fish" ;;
+    *)
+      # Bash reads .bashrc in a window, and only the first of these when you log in.
+      login_settings="$HOME/.profile"
+      for name in .bash_login .bash_profile; do
+        if [ -f "$HOME/$name" ]; then login_settings="$HOME/$name"; fi
+      done
+      add_line "$login_settings"
+      case "${SHELL:-}" in */bash) add_line "$HOME/.bashrc" ;; esac ;;
   esac
-  if ! grep -qsF "$line" "$settings"; then
-    printf '\n# Added by git burn\n%s\n' "$line" >> "$settings" ||
-      stop "could not write to $settings. Add this line to it: $line"
-    echo "Added $folder to your PATH, in $settings"
-  fi
   echo "Open a new terminal, then try it in any repo: git burn app.py"
+}
+
+add_line() {
+  if ! grep -qsF "$line" "$1"; then
+    printf '\n# Added by git burn\n%s\n' "$line" >> "$1" ||
+      stop "could not write to $1. Add this line to it: $line"
+    echo "Added $folder to your PATH, in $1"
+  fi
 }
 
 stop() {

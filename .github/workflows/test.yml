@@ -71,10 +71,12 @@ jobs:
             for time in first second; do
               SHELL=/bin/$shell PATH=/usr/bin:/bin GIT_BURN_URL="file://$PWD/git-burn" sh install.sh
             done
-            SHELL=/bin/$shell PATH=/usr/bin:/bin $shell -i -l -c 'git burn --version'
+            for kind in -i -il; do
+              SHELL=/bin/$shell PATH=/usr/bin:/bin $shell $kind -c 'git burn --version'
+            done
           done
           # Once in each file, although it was installed twice.
-          ! grep -c "Added by git burn" "$HOME"/.bashrc "$HOME"/.zshrc "$HOME"/.bash_profile 2>/dev/null | grep ':[2-9]'
+          ! grep -c "Added by git burn" "$HOME"/.bashrc "$HOME"/.zshrc "$HOME"/.bash_profile "$HOME"/.profile 2>/dev/null | grep ':[2-9]'
 
   computer:
     # GitHub's Linux computers run on Azure, so this shows whether a cloud machine is recognized.
