@@ -7,6 +7,7 @@
 - It runs a commit again before naming it as the biggest rise.
 - The heatmap shows in the terminal, and as a web page.
 - `git burn compare`: says whether an edit really made the program cheaper.
+- A plugin for Claude and Codex, with a skill that measures first and proves the result.
 - `git burn mcp`: lets coding agents measure, compare and search the history.
 - Replay: plays the heatmap from commit to commit.
 - CPU, memory (Python) and dollar views.

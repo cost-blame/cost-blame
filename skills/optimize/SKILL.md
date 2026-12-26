@@ -1,0 +1,27 @@
+---
+name: optimize
+description: Make a program use less CPU time or memory by measuring each line first and proving the result. Use when the user says something is slow or expensive to run, asks which line or commit made it slow, or asks whether an edit made it faster.
+---
+
+# Make code cheaper to run
+
+Use the git-burn tools. Do not guess which line is slow, and do not say that something got faster
+without `compare`.
+
+1. Find a command that does realistic work for about a second or more, such as
+   `["python", "report.py"]`, `["go", "test", "-bench=.", "-benchtime=1000x", "."]` or
+   `["cargo", "run"]`. If there is none, write a small benchmark script. The tools run the program
+   for real and more than once, so never use a command that sends, deletes or charges anything.
+2. Call `measure` with that command, and with `directory` set to the full path of the project. If the
+   user asks when it became slow, call `commits` instead.
+3. Read the most expensive line and what it calls. Fix that one first. Leave lines under 5% alone.
+4. Call `compare` with the same command, before you commit. It runs the last commit and your edited
+   files in turns.
+   - CHEAPER: keep the edit.
+   - NO CLEAR DIFFERENCE: say so. Undo the edit unless it is better for another reason.
+   - A warning that the output changed: the edit may be wrong. Find out before going on.
+5. Run the project's tests.
+6. Tell the user which line it was, what you changed, and the numbers from `compare`.
+
+Only CPU time is measured. If the total is much shorter than the program takes, it is waiting for a
+network, a disk or a database, and these tools cannot show where.

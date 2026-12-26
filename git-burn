@@ -3183,7 +3183,7 @@ COMMAND_SCHEMA = {
 DIRECTORY_SCHEMA = {
     "type": "string",
     "description": "Full path of the folder to run it in, inside a git repo. "
-                   "Default: where this server was started."}
+                   "Always pass it. Default: the project that is open, if the app says which."}
 TIMEOUT_SCHEMA = {"type": "integer", "minimum": 1, "maximum": 3600, "default": 300,
                   "description": "Stop everything after this many seconds."}
 MCP_TOOLS = [
@@ -3437,7 +3437,7 @@ class ToolCall:
         self.folder = None
 
     def run(self):
-        directory = self.arguments.get("directory") or os.getcwd()
+        directory = self.arguments.get("directory") or self.usual_directory()
         if not os.path.isdir(directory):
             raise ToolProblem(f"There is no folder {directory}")
         if self.arguments["command"][0].startswith("-"):
@@ -3449,6 +3449,16 @@ class ToolCall:
             if self.name == "compare":
                 return self.compare(directory)
             return self.commits(directory)
+
+    def usual_directory(self):
+        # Set by Claude Code. Its plugins do not always start in the user's project.
+        project = os.environ.get("CLAUDE_PROJECT_DIR")
+        if project:
+            return project
+        if os.environ.get("GIT_BURN_ASK_FOR_FOLDER"):
+            # Codex starts a plugin in the plugin's own folder, so this cannot be guessed.
+            raise ToolProblem("Pass directory: the full path of the project to run this in")
+        return os.getcwd()
 
     def measure(self, directory):
         memory_flag = ["--mem"] if self.arguments["memory"] else []

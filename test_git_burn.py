@@ -275,6 +275,9 @@ class GitBurnTest(RepoTest):
         with open(os.path.join(os.path.dirname(TOOL), "pyproject.toml")) as source:
             version = re.search(r'^version = "(.*)"', source.read(), re.MULTILINE)[1]
         self.assertEqual(self.burn("--version").stdout, f"git burn {version}\n")
+        for plugin in (".claude-plugin", ".codex-plugin"):
+            with open(os.path.join(os.path.dirname(TOOL), plugin, "plugin.json")) as source:
+                self.assertEqual(json.load(source)["version"], version)
 
 
 class CommitsTest(RepoTest):
@@ -1017,6 +1020,35 @@ class McpTest(RepoTest):
         self.assertIn("CHEAPER", result["content"][0]["text"])
         status = self.shell("git", "status", "--porcelain").stdout
         self.assertEqual(status, " M shop.py\n")
+
+    def test_each_plugin_starts_the_server_and_finds_the_project(self):
+        self.write("app.py", "for n in range(900_000): n * n\n")
+        root = os.path.dirname(TOOL)
+        with open(os.path.join(root, ".claude-plugin", "plugin.json")) as source:
+            claude = json.load(source)["mcpServers"]["git-burn"]
+        with open(os.path.join(root, ".codex-plugin", "mcp.json")) as source:
+            codex = json.load(source)["mcpServers"]["git-burn"]
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "measure", "arguments": {"command": ["app.py"]}}}
+
+        def ask(server, folder, extra):
+            words = [word.replace("${CLAUDE_PLUGIN_ROOT}", root) for word in server["args"]]
+            with subprocess.Popen(
+                    [server["command"], *words], cwd=folder, stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, text=True,
+                    env={**os.environ, **server.get("env", {}), **extra}) as process:
+                process.stdin.write(json.dumps(call) + "\n")
+                process.stdin.flush()
+                answer = json.loads(process.stdout.readline())
+                process.stdin.close()
+            return answer["result"]["content"][0]["text"]
+        with tempfile.TemporaryDirectory() as elsewhere:
+            answer = ask(claude, elsewhere, {"CLAUDE_PROJECT_DIR": self.folder.name})
+            self.assertIn("app.py:1", answer)
+        codex_folder = os.path.join(root, codex["cwd"])  # Codex counts from the plugin's folder
+        self.assertIn("Pass directory", ask(codex, codex_folder, {}))
+        call["params"]["arguments"]["directory"] = self.folder.name
+        self.assertIn("app.py:1", ask(codex, codex_folder, {}))
 
     def test_progress_timeout_and_cancelling_stop_the_program(self):
         heartbeat = os.path.join(self.folder.name, "heartbeat")

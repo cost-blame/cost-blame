@@ -1,0 +1,13 @@
+{
+  "name": "git-burn",
+  "description": "git blame, but for what each line costs to run",
+  "owner": { "name": "hemenduroy", "url": "https://github.com/hemenduroy" },
+  "plugins": [
+    {
+      "name": "git-burn",
+      "source": "./",
+      "description": "Finds the lines of code that cost the most to run, and proves whether an edit made them cheaper",
+      "category": "development"
+    }
+  ]
+}

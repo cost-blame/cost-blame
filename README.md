@@ -44,18 +44,29 @@ the last 3 commits.
 ## Give it to your coding agent
 
 Agents like to say "this should be faster now". With git burn they can measure it first, and prove
-it after. It has an MCP server built in:
+it after. The plugin has everything in it, so you do not need to install git burn first.
+
+**Claude** (the Code tab of the desktop app, and Claude Code in a terminal):
 
 ```sh
-claude mcp add --scope user git-burn -- git-burn mcp     # Claude Code
-codex mcp add git-burn -- git-burn mcp                   # Codex
+claude plugin install git-burn --marketplace hemenduroy/git-burn
 ```
 
-<details>
-<summary>Cursor, VS Code, Claude Desktop and others</summary>
+**Codex** (desktop app and terminal):
 
-Add this to the app's MCP settings. VS Code calls the outer key `servers`. If the app cannot find
-`git-burn`, give the full path, which `which git-burn` prints.
+```sh
+codex plugin marketplace add hemenduroy/git-burn
+codex plugin add git-burn@git-burn
+```
+
+Start a new chat afterwards, so that the app loads it.
+
+<details>
+<summary>Cursor, VS Code, the Chat tab of Claude Desktop, and others</summary>
+
+These use the MCP server directly. Install git burn as above, then add this to the app's MCP
+settings. VS Code calls the outer key `servers`. If the app cannot find `git-burn`, give the full
+path, which `which git-burn` prints.
 
 ```json
 { "mcpServers": { "git-burn": { "command": "git-burn", "args": ["mcp"] } } }
