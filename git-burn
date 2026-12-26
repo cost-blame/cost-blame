@@ -23,6 +23,7 @@ import functools
 import gc
 import gzip
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -693,8 +694,90 @@ class CpuMeter:
             self.line_timer.finish_early()
 
 
+@contextlib.contextmanager
+def memray_folder_on_path():
+    """Lets Python find memray where our advice puts it: away from the project's own packages."""
+    folder = memray_folder()
+    before = set(sys.modules)
+    sys.path.insert(0, folder)
+    try:
+        yield
+    finally:
+        sys.path.remove(folder)
+        for name in set(sys.modules) - before:
+            # The script must get its own copy of anything memray brought along.
+            filename = getattr(sys.modules[name], "__file__", None) or ""
+            if filename.startswith(folder + os.sep) and name.partition(".")[0] != "memray":
+                del sys.modules[name]
+
+
+def memray_folder():
+    python = sys.implementation.cache_tag + getattr(sys, "abiflags", "")
+    return os.path.join(os.path.expanduser("~"), ".local", "share", "git-burn", python)
+
+
+def memray_advice():
+    installer = [sys.executable, "-m", "pip", "install"]
+    if importlib.util.find_spec("pip") is None:
+        installer = ["uv", "pip", "install", "--python", sys.executable]  # uv leaves pip out
+    command = [*installer, "--no-deps", "--target", memray_folder(), "memray", "typing_extensions"]
+    return ("Memory runs are 2 to 5 times faster with memray, an open-source profiler (2 MB). "
+            "To add it:\n  " + shlex.join(command))
+
+
+class MemrayMeter:
+    """Has memray record every allocation, and asks it what was held at the highest point."""
+
+    unit = "bytes"
+    missed_peak = 0  # it never misses one
+
+    def __init__(self, paths, scratch):
+        with memray_folder_on_path():
+            import memray
+        self.memray = memray
+        self.paths = paths
+        self.cost_by_line = defaultdict(float)
+        self.total = 0.0
+        self.scratch = scratch
+
+    def start(self):
+        self.folder = os.path.realpath(tempfile.mkdtemp(prefix="git-burn-run-", dir=self.scratch))
+        self.recording = os.path.join(self.folder, "memory.bin")
+        with memray_folder_on_path():
+            self.tracker = self.memray.Tracker(
+                destination=self.memray.FileDestination(self.recording),
+                trace_python_allocators=True,
+                file_format=self.memray.FileFormat.AGGREGATED_ALLOCATIONS)
+        self.tracker.__enter__()
+
+    def stop(self):
+        self.tracker.__exit__(None, None, None)
+        try:
+            with memray_folder_on_path():
+                reader = self.memray.FileReader(self.recording)
+                for record in reader.get_high_watermark_allocation_records(merge_threads=True):
+                    self._add(record)
+        finally:
+            shutil.rmtree(self.folder, ignore_errors=True)
+
+    def _add(self, record):
+        self.total += record.size
+        for _function, filename, line_number in record.stack_trace():  # innermost call first
+            path = self.paths.lookup(filename)
+            if path is not None:
+                self.cost_by_line[path, line_number] += record.size
+                return
+
+
+def choose_memory_meter(paths, scratch):
+    try:
+        return MemrayMeter(paths, scratch)
+    except ImportError:
+        return MemoryMeter(paths)
+
+
 class MemoryMeter:
-    """Records which repo lines were holding memory at the highest point seen.
+    """Used without memray. Records which repo lines were holding memory at the highest point seen.
 
     Listing what is held takes seconds, so it is not done while the script runs. Each new high
     point is kept as a frozen copy of the process, which takes the system a few milliseconds.
@@ -872,7 +955,7 @@ def measured_run(arguments):
     language = language_of(options.target)
     if language != "python" and not options.module:
         run_other_language(language, options, paths, destination, history_path, machine)
-    meter = MemoryMeter(paths) if options.mem else CpuMeter(paths)
+    meter = choose_memory_meter(paths, options.scratch) if options.mem else CpuMeter(paths)
 
     script_path = None
     if options.module:
@@ -2386,6 +2469,8 @@ def save_profile(meter, root, destination, history_path, kind, version, script_p
     if machine is not None:
         result["dollars_per_second"] = dollars_per_cpu_second(machine) * machine["runs"]
         result["price_note"] = price_note(machine)
+    if isinstance(meter, MemoryMeter):
+        result["advice"] = memray_advice()
     if not options.copy_of:
         add_owners(root, result["lines"][:LINES_AFTER_RUN])
     if options.scratch:
@@ -2424,6 +2509,8 @@ def run_report(result, limit, use_color=False):
         rows.append("  This was a short run, so small lines are uncertain. Give it more work.")
     if "price_note" in result:
         rows += ["", result["price_note"]]
+    if "advice" in result:
+        rows += ["", result["advice"]]
     return rows
 
 
@@ -3118,6 +3205,8 @@ def command_commits(arguments):
     if biggest_rise:
         print("\n" + biggest_rise)
     print(f"\nWeb page with {len(measured)} commit(s): {output_path}")
+    if options.mem and options.advice:
+        print("\n" + options.advice)
 
 
 def cpu_entries(commits):
@@ -3268,7 +3357,7 @@ def confirm_commits(options, root, commits):
         print(f"If a commit looks more expensive, up to {2 * RUNS_TO_CHECK_A_RISE} more runs check "
               "whether it really is.")
     if options.mem:
-        print("Memory runs can be 5 to 50 times slower than normal.")
+        print("Memory runs are slower than normal: 2 to 5 times with memray, 5 to 50 times without.")
     if git("-C", root, "status", "--porcelain", "--untracked-files=no").strip():
         print("Your uncommitted edits are not included.")
     if not options.yes:
@@ -3304,6 +3393,7 @@ def measure_commit(root, commit, language, python, script, script_path, options,
             if problem is None:
                 cost = format_cost(result["total"], result["unit"])
                 costs.append(cost + missed_peak_note(result["missed_peak"]))
+                options.advice = result.get("advice")
             else:
                 problem = printable(problem)
                 return costs, f"memory failed: {problem}" if costs else f"skipped: {problem}"

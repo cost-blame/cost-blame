@@ -34,6 +34,13 @@ jobs:
           go-version: stable
           cache: false
       - run: cargo --version
+      - name: Add memray with the command git burn prints
+        run: |
+          cd "$(mktemp -d)" && git init -q && echo 'print(1)' > app.py
+          python3 "$GITHUB_WORKSPACE/git-burn" --mem app.py 2>&1 | tee printed.txt
+          sh -c "$(grep 'pip install' printed.txt)"
+          python3 "$GITHUB_WORKSPACE/git-burn" --mem app.py 2>&1 | tee printed.txt
+          ! grep -q 'faster with memray' printed.txt
       - run: python3 -m unittest -v
       - run: ./demo.sh
 

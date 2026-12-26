@@ -18,6 +18,13 @@ from unittest import mock
 TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "git-burn")
 
 
+def load_tool():
+    loader = importlib.machinery.SourceFileLoader("git_burn", TOOL)
+    burn = importlib.util.module_from_spec(importlib.util.spec_from_loader("git_burn", loader))
+    loader.exec_module(burn)
+    return burn
+
+
 class RepoTest(unittest.TestCase):
     """Gives each test its own empty repo."""
 
@@ -115,48 +122,6 @@ class GitBurnTest(RepoTest):
         lines = self.profile("cpu")["files"]["work.py"]["lines"]
         self.assertGreater(lines["3"], 10 * lines.get("4", 0), lines)  # line 4 only waits
 
-    def test_memory_finds_the_lines_holding_it(self):
-        self.write("work.py", (
-            "import time\n"
-            "small = bytearray(20 * 1024 * 1024)\n"
-            "large = bytearray(60 * 1024 * 1024)\n"
-            "time.sleep(0.2)\n"))
-        self.burn("run", "--mem", "work.py")
-        lines = self.profile("mem")["files"]["work.py"]["lines"]
-        self.assertAlmostEqual(lines["2"] / 1024 / 1024, 20, delta=0.5)
-        self.assertAlmostEqual(lines["3"] / 1024 / 1024, 60, delta=0.5)
-
-    def test_memory_that_is_freed_again_is_caught_or_reported(self):
-        self.write("work.py", (
-            "import time\n"
-            "big = bytearray(40 * 1024 * 1024)\n"
-            "time.sleep(0.2)\n"
-            "del big\n"
-            "time.sleep(0.2)\n"))
-        self.burn("run", "--mem", "work.py")
-        self.assertAlmostEqual(self.profile("mem")["total"] / 1024 / 1024, 40, delta=1)
-        self.write("work.py", "len(bytearray(40 * 1024 * 1024))\n")
-        result = self.burn("run", "--mem", "work.py")
-        self.assertIn("missed a short spike to 40", result.stderr)
-
-    def test_memory_leaves_the_program_alone(self):
-        self.write("work.py", (
-            "import os, signal, subprocess, sys, time\n"
-            "kept = [bytearray(9_000_000) for n in range(6) if time.sleep(0.03) is None]\n"
-            "child = subprocess.Popen(['sh', '-c', 'sleep 0.3; echo child ran'], stdout=-1)\n"
-            "kept.append(bytearray(30_000_000)); time.sleep(0.1)  # a high point while it runs\n"
-            "print(child.communicate()[0])\n"
-            "try:\n"
-            "    os.wait()\n"
-            "except ChildProcessError:\n"
-            "    print('no unknown children')\n"
-            "sys.exit(3)\n"))
-        result = self.burn("--mem", "work.py")
-        self.assertEqual(result.returncode, 3, result.stderr)
-        self.assertIn("child ran", result.stdout)
-        self.assertIn("no unknown children", result.stdout)
-        self.assertAlmostEqual(self.profile("mem")["files"]["work.py"]["lines"]["2"] / 1e6, 54, delta=1)
-
     def test_dollars_on_a_machine(self):
         self.write("work.py", "for n in range(5_000_000): n * n\n")
 
@@ -185,14 +150,8 @@ class GitBurnTest(RepoTest):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(problem, result.stderr)
 
-    def load_tool(self):
-        loader = importlib.machinery.SourceFileLoader("git_burn", TOOL)
-        burn = importlib.util.module_from_spec(importlib.util.spec_from_loader("git_burn", loader))
-        loader.exec_module(burn)
-        return burn
-
     def test_each_kind_of_cost_has_its_own_colors(self):
-        burn = self.load_tool()
+        burn = load_tool()
         for ramps in (burn.RAMPS, burn.RAMPS_256):
             self.assertEqual(set(ramps), {"cpu", "mem", "dollars"})
             for ramp in ramps.values():
@@ -205,7 +164,7 @@ class GitBurnTest(RepoTest):
                          ["208", "226", "196"])
 
     def test_recognizes_the_computer(self):
-        burn = self.load_tool()
+        burn = load_tool()
         machines = burn.machines_by_key(burn.machine_groups(0.2))
         count = sum(len(sizes) for families in burn.machine_groups(0.2).values()
                     for sizes in families.values())
@@ -377,6 +336,92 @@ class GitBurnTest(RepoTest):
         for plugin in (".claude-plugin", ".codex-plugin"):
             with open(os.path.join(os.path.dirname(TOOL), plugin, "plugin.json")) as source:
                 self.assertEqual(json.load(source)["version"], version)
+
+
+class MemoryTest(RepoTest):
+    """Without memray, whether or not this computer has it."""
+
+    def setUp(self):
+        super().setUp()
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = home.name
+
+    def shell(self, *command):
+        environment = {**os.environ, "HOME": getattr(self, "home", os.environ["HOME"])}
+        return subprocess.run(command, cwd=self.folder.name, capture_output=True, text=True,
+                              env=environment)
+
+    def check_short_spike(self, result):
+        self.assertIn("missed a short spike to 40", result.stderr)
+        self.assertIn("faster with memray", result.stderr)
+
+    def test_memory_finds_the_lines_holding_it(self):
+        self.write("work.py", (
+            "import time\n"
+            "small = bytearray(20 * 1024 * 1024)\n"
+            "large = bytearray(60 * 1024 * 1024)\n"
+            "time.sleep(0.2)\n"))
+        self.burn("run", "--mem", "work.py")
+        lines = self.profile("mem")["files"]["work.py"]["lines"]
+        self.assertAlmostEqual(lines["2"] / 1024 / 1024, 20, delta=0.5)
+        self.assertAlmostEqual(lines["3"] / 1024 / 1024, 60, delta=0.5)
+
+    def test_memory_that_is_freed_again_is_caught_or_reported(self):
+        self.write("work.py", (
+            "import time\n"
+            "big = bytearray(40 * 1024 * 1024)\n"
+            "time.sleep(0.2)\n"
+            "del big\n"
+            "time.sleep(0.2)\n"))
+        self.burn("run", "--mem", "work.py")
+        self.assertAlmostEqual(self.profile("mem")["total"] / 1024 / 1024, 40, delta=1)
+        self.write("work.py", "len(bytearray(40 * 1024 * 1024))\n")
+        self.check_short_spike(self.burn("run", "--mem", "work.py"))
+
+    def test_memory_leaves_the_program_alone(self):
+        self.write("work.py", (
+            "import os, signal, subprocess, sys, time\n"
+            "kept = [bytearray(9_000_000) for n in range(6) if time.sleep(0.03) is None]\n"
+            "child = subprocess.Popen(['sh', '-c', 'sleep 0.3; echo child ran'], stdout=-1)\n"
+            "kept.append(bytearray(30_000_000)); time.sleep(0.1)  # a high point while it runs\n"
+            "print(child.communicate()[0])\n"
+            "try:\n"
+            "    os.wait()\n"
+            "except ChildProcessError:\n"
+            "    print('no unknown children')\n"
+            "sys.exit(3)\n"))
+        result = self.burn("--mem", "work.py")
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn("child ran", result.stdout)
+        self.assertIn("no unknown children", result.stdout)
+        self.assertAlmostEqual(self.profile("mem")["files"]["work.py"]["lines"]["2"] / 1e6, 54, delta=1)
+
+
+@unittest.skipUnless(os.path.isdir(load_tool().memray_folder()), "git burn has no memray here")
+class MemrayTest(MemoryTest):
+    def setUp(self):
+        super().setUp()
+        self.home = os.environ["HOME"]
+
+    def check_short_spike(self, result):
+        self.assertAlmostEqual(self.profile("mem")["total"] / 1024 / 1024, 40, delta=1)
+        self.assertNotIn("memray", result.stderr)
+
+    def test_the_program_gets_its_own_packages_and_threads_count(self):
+        self.write("typing_extensions.py", "mine = True\n")
+        self.write("work.py", (
+            "import threading, typing_extensions\n"
+            "print('mine', typing_extensions.mine)\n"
+            "kept = []\n"
+            "thread = threading.Thread(target=lambda: kept.append(bytearray(30_000_000)))\n"
+            "thread.start(); thread.join()\n"))
+        result = self.burn("--mem", "work.py")
+        self.assertIn("mine True", result.stdout, result.stderr)
+        self.assertAlmostEqual(self.profile("mem")["files"]["work.py"]["lines"]["4"] / 1e6, 30, delta=1)
+        result = self.burn("--commits", "1", "--mem", "--yes", "work.py")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreater(self.map_data("work.py")["rows"][3]["mem"][0], 29e6)
 
 
 class CommitsTest(RepoTest):

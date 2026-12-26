@@ -197,9 +197,8 @@ samples on macOS. Tight Python loops of very cheap lines are harder: there we ha
 
 We also tried [Scalene](https://github.com/plasma-umass/scalene) 2.4, a good open-source profiler, on
 our Python test programs. Its worst line was off by 9 to 29 points, and git burn's by 2 to 8, in less
-time. These are our own programs, so see for yourself on yours. For memory, Scalene is much faster
-(2 seconds where git burn needs 12), but it adds up all that a line ever asked for, and git burn shows
-what was still held at the peak.
+time. These are our own programs, so see for yourself on yours. For memory, Scalene adds up all that a line
+ever asked for, while git burn shows what was still held at the peak.
 
 Time that cannot be tied to a line is never spread over the others. It is shown as "Elsewhere".
 
@@ -220,7 +219,7 @@ No AI and no guessing: it uses real timers.
 |---|---|
 | **Python** | Checks which line is running 200 times a second, then times the lines around it for a moment to see which one is slow |
 | **TypeScript, JavaScript** | Reads the detailed log of V8, the engine inside Node, including functions it merged together |
-| **Python memory** | Uses Python's own memory tracer, and keeps a frozen copy of the program at its highest point |
+| **Python memory** | Uses [memray](https://github.com/bloomberg/memray) if you add it: `git burn --mem` prints the command. Without it, a slower tracer that comes with Python |
 | **Go** | Uses Go's own profiler, which it switches on without changing your files |
 | **Rust** | Builds with `--release`, then samples every thread that used the CPU, 1000 times a second |
 
@@ -229,7 +228,7 @@ Lines are matched between commits by comparing the text, and `git blame` says wh
 ## More options
 
 ```sh
-git burn --mem app.py                             # memory at the peak, slower (Python)
+git burn --mem app.py                             # memory at the peak (Python)
 git burn --machine m7i.large app.py               # dollars; also works with --commits
 git burn --commits --file shop/orders.py app.py   # follow one file: only commits that changed it
 ```
