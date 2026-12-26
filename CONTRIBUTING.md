@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping. The whole tool is one file, `git-burn`, and it needs nothing but Python.
+Thanks for helping. The whole tool is one file, `git-cost-blame`, and it needs nothing but Python.
 
 ```sh
 ./demo.sh                 # see it work
@@ -13,7 +13,7 @@ python3 -m unittest -v    # tests for a language are skipped if it is not instal
 1. **Never show a cost that was not measured.** Label estimates as estimates. If time cannot be
    placed on a line, leave it out of the lines and keep it in the total.
 2. **Never write into the user's files.** The one exception is the HTML they asked for.
-   Measurements go in `.git/burn`.
+   Measurements go in `.git/cost-blame`.
 3. **No dependencies.** One file that people can read, copy and trust.
 4. **Explicit code.** Descriptive names, steps in between, plain if/else.
 

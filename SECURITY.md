@@ -1,18 +1,18 @@
 # Security
 
-git burn runs your own program, on your own machine. It sends nothing anywhere.
+cost-blame runs your own program, on your own machine. It sends nothing anywhere.
 The first `--mem` run downloads [memray](https://pypi.org/project/memray/) from PyPI. Version and
-fingerprint are fixed in git burn, and any other file is refused.
+fingerprint are fixed in cost-blame, and any other file is refused.
 On an Azure or Google Cloud machine, it asks the machine's own metadata address (169.254.169.254) which
 size it is, to pick a price.
 
-`git burn setup` changes the settings of your coding agents, after it shows you what it will do.
+`git cost-blame setup` changes the settings of your coding agents, after it shows you what it will do.
 
 Three things to know:
 
-- `git burn --commits` runs code from **old commits** of the repo you are in. Only use it on repos
+- `git cost-blame --commits` runs code from **old commits** of the repo you are in. Only use it on repos
   you trust, as you would with `git bisect run`.
-- `git burn mcp` lets a coding agent run programs in your repos. Every tool is marked as one that can
+- `git cost-blame mcp` lets a coding agent run programs in your repos. Every tool is marked as one that can
   change things, so that the agent's app can ask you first. It only talks to the app that started it.
 - The heatmap is a single HTML file that contains the source code of the measured file. Share it
   only with people who may see that code.

@@ -18,13 +18,13 @@ def ask(request_id, method, parameters):
     sys.exit(f"Codex stopped before it answered {method}")
 
 
-ask(1, "initialize", {"clientInfo": {"name": "git-burn-test", "version": "1"}})
+ask(1, "initialize", {"clientInfo": {"name": "cost-blame-test", "version": "1"}})
 process.stdin.write(json.dumps({"method": "initialized"}) + "\n")
 servers = {server["name"]: server for server in ask(2, "mcpServerStatus/list", {})["data"]}
 skills = json.dumps(ask(3, "skills/list", {"cwds": [os.getcwd()]}))
 process.terminate()
 
 print("servers:", {name: sorted(server["tools"]) for name, server in servers.items()})
-assert sorted(servers["git-burn"]["tools"]) == ["commits", "compare", "measure", "set_machine"]
+assert sorted(servers["cost-blame"]["tools"]) == ["commits", "compare", "measure", "set_machine"]
 assert "make-code-faster" in skills, skills
 print("Codex found the tools and the skill")

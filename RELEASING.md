@@ -9,8 +9,8 @@
    - Security: turn on private vulnerability reporting. `SECURITY.md` sends people there.
    - Environments: make one called `pypi`, and require your approval.
    - Releases: turn on immutable releases, so that nobody can replace a published file.
-3. On [PyPI](https://pypi.org/manage/account/publishing/), add a pending publisher: project `git-burn`,
-   owner `hemenduroy`, repo `git-burn`, workflow `release.yml`, environment `pypi`. No password is stored anywhere.
+3. On [PyPI](https://pypi.org/manage/account/publishing/), add a pending publisher: project `cost-blame`,
+   owner `cost-blame`, repo `cost-blame`, workflow `release.yml`, environment `pypi`. No password is stored anywhere.
 
 ## Every time
 
@@ -24,8 +24,8 @@ lists the MCP server in the official registry.
 
 ## After the first release
 
-- README: `uv tool install git-burn` and `pipx install git-burn` now work. Use a version for the
-  Action (`@v0.1.0`), and offer `uvx git-burn mcp`.
+- README: `uv tool install cost-blame` and `pipx install cost-blame` now work. Use a version for the
+  Action (`@v0.1.0`), and offer `uvx cost-blame mcp`.
 - Add the topic `gemini-cli-extension`, which lists it in Gemini's gallery.
 - Submit the plugin to the directories of [Claude](https://code.claude.com/docs/en/plugins),
   [OpenAI](https://developers.openai.com/plugins/deploy/submission) and [Cursor](https://cursor.com/marketplace).

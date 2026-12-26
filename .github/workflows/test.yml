@@ -55,14 +55,14 @@ jobs:
           cd "$(mktemp -d)" && git init -q
           python3 -m venv .venv && .venv/bin/pip install -q six
           echo 'import six; print(sum(n * n for n in range(3_000_000)))' > app.py
-          git burn --version
-          git burn app.py
-          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | git burn mcp | grep -q measure
-          pipx uninstall git-burn
+          git cost-blame --version
+          git cost-blame app.py
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | git cost-blame mcp | grep -q measure
+          pipx uninstall cost-blame
       - name: Install with the script
         run: |
-          GIT_BURN_URL="file://$PWD/git-burn" sh install.sh
-          "$HOME/.local/bin/git-burn" --version
+          COST_BLAME_URL="file://$PWD/git-cost-blame" sh install.sh
+          "$HOME/.local/bin/git-cost-blame" --version
       - name: A new terminal finds it, on a computer with nothing set up
         run: |
           export HOME="$(mktemp -d)"
@@ -70,14 +70,14 @@ jobs:
           for shell in bash zsh; do
             command -v $shell || continue
             for time in first second; do
-              SHELL=/bin/$shell PATH=/usr/bin:/bin GIT_BURN_URL="file://$PWD/git-burn" sh install.sh
+              SHELL=/bin/$shell PATH=/usr/bin:/bin COST_BLAME_URL="file://$PWD/git-cost-blame" sh install.sh
             done
             for kind in -i -il; do
-              SHELL=/bin/$shell PATH=/usr/bin:/bin $shell $kind -c 'git burn --version'
+              SHELL=/bin/$shell PATH=/usr/bin:/bin $shell $kind -c 'git cost-blame --version'
             done
           done
           # Once in each file, although it was installed twice.
-          ! grep -c "Added by git burn" "$HOME"/.bashrc "$HOME"/.zshrc "$HOME"/.bash_profile "$HOME"/.profile 2>/dev/null | grep ':[2-9]'
+          ! grep -c "Added by cost-blame" "$HOME"/.bashrc "$HOME"/.zshrc "$HOME"/.bash_profile "$HOME"/.profile 2>/dev/null | grep ':[2-9]'
 
   computer:
     # GitHub's computers are rented cloud machines, so this shows whether one is recognized.
@@ -89,8 +89,8 @@ jobs:
           persist-credentials: false
       - run: |
           head /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/product_name /sys/class/dmi/id/chassis_asset_tag
-          python3 -c 'import runpy; print(runpy.run_path("git-burn")["this_computer"]())'
-          python3 git-burn machines | grep '^This computer: '
+          python3 -c 'import runpy; print(runpy.run_path("git-cost-blame")["this_computer"]())'
+          python3 git-cost-blame machines | grep '^This computer: '
 
   plugins:
     # Installs the plugin in both apps, from this repo, and lets Codex start its server.
@@ -105,32 +105,32 @@ jobs:
         run: |
           claude plugin validate .
           claude plugin marketplace add ./
-          claude plugin install git-burn@git-burn
-          claude plugin details git-burn
+          claude plugin install cost-blame@cost-blame
+          claude plugin details cost-blame
       - name: Codex
         run: |
           codex plugin marketplace add ./
-          codex plugin add git-burn@git-burn
+          codex plugin add cost-blame@cost-blame
           python3 .github/check_codex.py
       - name: Copilot and Gemini
         run: |
           npm install --global @github/copilot@1.0.129 @google/gemini-cli@0.74.1
           copilot plugin marketplace add "$PWD"
-          copilot plugin install git-burn@git-burn
+          copilot plugin install cost-blame@cost-blame
           copilot plugin list
           # Gemini asks before it takes a folder on this computer. From GitHub it does not.
           mkdir -p "$HOME/.gemini"
           echo "{\"$PWD\": \"TRUST_FOLDER\"}" > "$HOME/.gemini/trustedFolders.json"
           gemini extensions install "$PWD" --consent
           gemini extensions list
-      - name: git burn setup does all of that by itself, on a computer without it
+      - name: git cost-blame setup does all of that by itself, on a computer without it
         run: |
-          export HOME="$(mktemp -d)" GIT_BURN_REPO="$PWD"
+          export HOME="$(mktemp -d)" COST_BLAME_REPO="$PWD"
           mkdir "$HOME/.cursor" "$HOME/.gemini"
           echo "{\"$PWD\": \"TRUST_FOLDER\"}" > "$HOME/.gemini/trustedFolders.json"
-          python3 git-burn setup --yes | tee setup.txt
+          python3 git-cost-blame setup --yes | tee setup.txt
           for agent in Claude Codex "GitHub Copilot" Gemini Cursor; do grep -q "^$agent: ready" setup.txt; done
-          python3 git-burn setup --yes  # a second time does no harm
+          python3 git-cost-blame setup --yes  # a second time does no harm
 
   pull-request-check:
     # The action itself, on a program that gets slower, and then faster.

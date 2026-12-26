@@ -1,17 +1,17 @@
-# git burn, for coding agents
+# cost-blame, for coding agents
 
-git burn measures what each line of a program costs to run, and checks whether an edit really made it
+cost-blame measures what each line of a program costs to run, and checks whether an edit really made it
 cheaper. It works with Python, TypeScript, JavaScript, Go and Rust, on macOS and Linux.
 
 ## Install it
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/hemenduroy/git-burn/main/install.sh | sh
-~/.local/bin/git-burn setup --yes   # adds its tools to the coding agents on this computer
+curl -fsSL https://cost-blame.github.io/install.sh | sh
+~/.local/bin/git-cost-blame setup --yes   # adds its tools to the coding agents on this computer
 ```
 
 It installs one file for this user only, and needs git and Python 3.9 or later. The tools appear in the next
-chat. Until then, use the commands below, with the full path `~/.local/bin/git-burn`.
+chat. Until then, use the commands below, with the full path `~/.local/bin/git-cost-blame`.
 
 ## Ask which machine
 
@@ -19,24 +19,24 @@ Ask the user which machine their code runs on, and save their answer. Every doll
 Do not guess it for them.
 
 ```sh
-~/.local/bin/git-burn machine m7i.large   # their answer, or `none` for CPU time only
+~/.local/bin/git-cost-blame machine m7i.large   # their answer, or `none` for CPU time only
 ```
 
 ## Use it
 
 1. Find a command that does realistic work for a second or more. If there is none, write a small
-   benchmark. git burn **really runs the program**, more than once: never pick one that sends, deletes
+   benchmark. cost-blame **really runs the program**, more than once: never pick one that sends, deletes
    or charges anything, and tell the user which command you picked.
-2. `git-burn python app.py` lists the lines that cost the most. Improve the first one. Leave lines
+2. `git-cost-blame python app.py` lists the lines that cost the most. Improve the first one. Leave lines
    under 5% alone.
-3. `git-burn compare --yes python app.py` runs the last commit and your edit in turns. Only say that it
+3. `git-cost-blame compare --yes python app.py` runs the last commit and your edit in turns. Only say that it
    is faster if the answer is `CHEAPER`. If it says that the output changed, find out why.
 4. Run the project's tests.
 
-Which commit made it slow? `git-burn --commits 5 --yes python app.py`
+Which commit made it slow? `git-cost-blame --commits 5 --yes python app.py`
 
 Add `--json` to any of them for JSON. The program can also be `app.ts`, `node app.js`, `go run .`,
 `go test -bench=. -benchtime=1000x .` or `cargo run`. It counts CPU time, so waiting for a network or a
 database is not in it.
 
-Everything else: https://github.com/hemenduroy/git-burn/blob/main/docs/guide.md
+Everything else: https://github.com/cost-blame/cost-blame/blob/main/docs/guide.md

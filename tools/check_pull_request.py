@@ -6,13 +6,13 @@ import shlex
 import subprocess
 import sys
 
-GIT_BURN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "git-burn")
+COST_BLAME = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "git-cost-blame")
 HEADINGS = {"cheaper": "🟢 Cheaper to run", "more expensive": "🔴 More expensive to run",
             "no clear difference": "⚪ No clear difference in cost"}
 
 
 def main():
-    command = shlex.split(os.environ["GIT_BURN_RUN"])
+    command = shlex.split(os.environ["COST_BLAME_RUN"])
     # GitHub checks out a pull request as already merged, so the commit before is the code without it.
     has_parent = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "HEAD^1"],
                                 stdout=subprocess.DEVNULL)
@@ -20,10 +20,10 @@ def main():
         fetched = subprocess.run(["git", "fetch", "--quiet", "--deepen=1"])
         if fetched.returncode != 0:
             stop("could not get the commit before this one. Set `fetch-depth: 2` on actions/checkout.")
-    machine = os.environ.get("GIT_BURN_MACHINE", "")
+    machine = os.environ.get("COST_BLAME_MACHINE", "")
     price = [f"--machine={machine}"] if machine else []
     measured = subprocess.run(
-        [sys.executable, GIT_BURN, "compare", "--json", "--yes", "--with=HEAD^1", *price, *command],
+        [sys.executable, COST_BLAME, "compare", "--json", "--yes", "--with=HEAD^1", *price, *command],
         stdout=subprocess.PIPE, encoding="utf-8")
     if measured.returncode != 0:
         stop("could not compare. The reason is above.")
@@ -32,14 +32,14 @@ def main():
     with open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a", encoding="utf-8") as summary:
         summary.write(describe(result, shlex.join(command)))
     if result["verdict"] == "more expensive":
-        is_error = os.environ.get("GIT_BURN_FAIL", "").lower() == "true"
+        is_error = os.environ.get("COST_BLAME_FAIL", "").lower() == "true"
         annotate("error" if is_error else "warning", result)
         if is_error:
             sys.exit(1)
 
 
 def stop(reason):
-    print(f"::error title=git burn::{escape(reason)}")
+    print(f"::error title=cost-blame::{escape(reason)}")
     sys.exit(1)
 
 
@@ -63,7 +63,7 @@ def describe(result, command):
         place = html.escape(f"{line['path']}:{line['line']}")
         rows.append(f"<tr><td>{milliseconds(line['cost'])}</td><td>{line['share']:.0%}</td>"
                     f"<td><code>{place}</code></td><td><code>{html.escape(line['code'][:100])}</code></td></tr>")
-    rows += ["</table>", "", "Measured by [git burn](https://github.com/hemenduroy/git-burn).", ""]
+    rows += ["</table>", "", "Measured by [cost-blame](https://github.com/cost-blame/cost-blame).", ""]
     return "\n".join(rows)
 
 

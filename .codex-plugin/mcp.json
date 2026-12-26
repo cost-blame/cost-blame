@@ -1,10 +1,10 @@
 {
   "mcpServers": {
-    "git-burn": {
+    "cost-blame": {
       "command": "python3",
-      "args": ["git-burn", "mcp"],
+      "args": ["git-cost-blame", "mcp"],
       "cwd": ".",
-      "env": { "GIT_BURN_ASK_FOR_FOLDER": "1" },
+      "env": { "COST_BLAME_ASK_FOR_FOLDER": "1" },
       "tool_timeout_sec": 3700
     }
   }

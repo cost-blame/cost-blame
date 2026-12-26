@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""git burn: git blame, but for what each line costs to run.
+"""cost-blame: git blame, but for what each line costs to run.
 
-  git burn app.py                  the most expensive lines
-  git burn --commits 5 app.py      heatmap across the last 5 commits
-  git burn compare app.py          compare your edit with the last commit
-  git burn machine                 choose the machine for dollar estimates
-  git burn setup                   add it to your coding agents
+  git cost-blame app.py                  the most expensive lines
+  git cost-blame --commits 5 app.py      heatmap across the last 5 commits
+  git cost-blame compare app.py          compare your edit with the last commit
+  git cost-blame machine                 choose the machine for dollar estimates
+  git cost-blame setup                   add it to your coding agents
 
 Runs your program for real. Also: app.ts, app.js, go run ., go test, cargo run.
 
@@ -14,7 +14,7 @@ Options go before the program:
   --mem                            memory instead of CPU time (Python only, slower)
   --json                           the result as JSON, for scripts and agents
 
-Guide and issues: https://github.com/hemenduroy/git-burn
+Guide and issues: https://github.com/cost-blame/cost-blame
 """
 import argparse
 import base64
@@ -51,8 +51,8 @@ import zipfile
 from collections import defaultdict
 
 VERSION = "0.1.0"
-MCP_SERVER_INFO = {"name": "git-burn", "version": VERSION}
-GITHUB_REPO = "hemenduroy/git-burn"
+MCP_SERVER_INFO = {"name": "cost-blame", "version": VERSION}
+GITHUB_REPO = "cost-blame/cost-blame"
 SAMPLE_SECONDS = 0.005
 LINE_TIMING_NANOSECONDS = 500_000
 MOST_LINES_TIMED = 2000
@@ -66,19 +66,19 @@ MEMORY_STACK_DEPTH = 25
 MEMORY_LAUNCHER = (
     "import sys; path = sys.argv.pop(1); sys.path[0] = path.rpartition('/')[0]\n"
     "from importlib import machinery, util\n"
-    "loader = machinery.SourceFileLoader('git_burn', path); sys.dont_write_bytecode = True\n"
-    "module = util.module_from_spec(util.spec_from_loader('git_burn', loader))\n"
+    "loader = machinery.SourceFileLoader('cost_blame', path); sys.dont_write_bytecode = True\n"
+    "module = util.module_from_spec(util.spec_from_loader('cost_blame', loader))\n"
     "loader.exec_module(module); sys.dont_write_bytecode = False\n"
     "with module.measured_run(sys.argv[2:]) as run: run()")
 MISSED_PEAK_SHARE = 0.8
 OLDEST_PYTHON_FOR_MEMRAY = (3, 11)  # with 3.9, it loses the line number of some allocations
 VERSIONS_KEPT = 100
 COMMITS_BY_DEFAULT = 3
-COMMITS_SETTING = "burn.commits"
-MACHINE_SETTING = "burn.machine"
+COMMITS_SETTING = "cost-blame.commits"
+MACHINE_SETTING = "cost-blame.machine"
 NO_MACHINE = "none"  # the choice to see CPU time only
-RUNS_SETTING = "burn.runs"
-ELECTRICITY_SETTING = "burn.electricity"
+RUNS_SETTING = "cost-blame.runs"
+ELECTRICITY_SETTING = "cost-blame.electricity"
 RUNS_PRICED_BY_DEFAULT = 1_000_000
 # Shown when this computer has no price of its own.
 STAND_INS = {"AWS": "m7i.large", "Azure": "d2s_v5", "Google Cloud": "n2-standard-2"}
@@ -399,7 +399,7 @@ GIT_WITHOUT_HOOKS = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=fal
 
 
 def fail(message):
-    sys.exit(f"git burn: {message}")
+    sys.exit(f"cost-blame: {message}")
 
 
 def git(*arguments, check=True):
@@ -420,7 +420,7 @@ def profile_path(kind):
     # Lives inside .git, so it can never be committed by accident. The common folder is
     # shared by all worktrees, so results outlive the temporary ones --commits makes.
     git_folder = os.path.abspath(git("rev-parse", "--git-common-dir").strip())
-    return os.path.join(git_folder, "burn", f"{kind}.json")
+    return os.path.join(git_folder, "cost-blame", f"{kind}.json")
 
 
 def write_json(path, data):
@@ -745,7 +745,7 @@ class CpuMeter:
 
 @contextlib.contextmanager
 def memray_folder_on_path():
-    """Lets Python find memray in git burn's own folder, away from the project's packages."""
+    """Lets Python find memray in cost-blame's own folder, away from the project's packages."""
     folder = memray_folder()
     before = set(sys.modules)
     sys.path.insert(0, folder)
@@ -762,12 +762,12 @@ def memray_folder_on_path():
 
 def memray_folder():
     python = f"cp{sys.version_info[0]}{sys.version_info[1]}{getattr(sys, 'abiflags', '')}"
-    return os.path.join(os.path.expanduser("~"), ".local", "share", "git-burn",
+    return os.path.join(os.path.expanduser("~"), ".local", "share", "cost-blame",
                         f"memray-{MEMRAY_VERSION}-{python}")
 
 
 def set_up_memray():
-    """Puts memray in git burn's own folder. Needs no pip, as many projects do not have it."""
+    """Puts memray in cost-blame's own folder. Needs no pip, as many projects do not have it."""
     folder = memray_folder()
     system = {"darwin": "macosx"}.get(sys.platform, "musllinux")
     if platform.libc_ver()[0] == "glibc":
@@ -780,7 +780,7 @@ def set_up_memray():
     kind, fingerprint = files[0]
     helper_version, helper_fingerprint = MEMRAY_HELPER
     os.makedirs(os.path.dirname(folder), exist_ok=True)
-    print("git burn: setting up memory measuring (first time only)", file=sys.stderr, flush=True)
+    print("cost-blame: setting up memory measuring (first time only)", file=sys.stderr, flush=True)
     with tempfile.TemporaryDirectory(dir=os.path.dirname(folder)) as unfinished:
         ready = os.path.join(unfinished, "ready")
         for name, expected in (
@@ -828,7 +828,7 @@ class MemrayMeter:
         self.scratch = scratch
 
     def start(self):
-        self.folder = os.path.realpath(tempfile.mkdtemp(prefix="git-burn-run-", dir=self.scratch))
+        self.folder = os.path.realpath(tempfile.mkdtemp(prefix="cost-blame-run-", dir=self.scratch))
         self.recording = os.path.join(self.folder, "memory.bin")
         with memray_folder_on_path():
             self.tracker = self.memray.Tracker(
@@ -1011,7 +1011,7 @@ def command_run(arguments):
 def measured_run(arguments):
     """Gives a function that runs the script, and measures while it is used."""
     parser = argparse.ArgumentParser(
-        prog="git burn", usage="git burn [options] program ...",
+        prog="cost-blame", usage="git cost-blame [options] program ...",
         description="Runs your program and lists the lines that cost the most. Options go before "
                     "the program; anything after it is passed to it.")
     parser.add_argument("--mem", action="store_true",
@@ -1024,7 +1024,7 @@ def measured_run(arguments):
     parser.add_argument("--scratch", help=argparse.SUPPRESS)
     # Set by --commits --keep-script: the script is not part of the commit being measured.
     parser.add_argument("--hide-script", action="store_true", help=argparse.SUPPRESS)
-    # Set by git burn itself, after it chose which Python to use.
+    # Set by cost-blame itself, after it chose which Python to use.
     parser.add_argument("--python-chosen", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("target")
     parser.add_argument("target_arguments", nargs=argparse.REMAINDER)
@@ -1119,13 +1119,13 @@ def keep_output_for_json():
 
 def run_for_json(options):
     """Measures in a separate process, so that what the program prints cannot mix with the JSON."""
-    with tempfile.TemporaryDirectory(prefix="git-burn-") as folder:
+    with tempfile.TemporaryDirectory(prefix="cost-blame-") as folder:
         options.scratch = folder
         arguments = [word for word in run_arguments(options) if word != "--python-chosen"]
         finished = subprocess.run([sys.executable, os.path.realpath(__file__), *arguments], stdout=2)
         result_path = os.path.join(folder, RESULT_FILE)
         if not os.path.isfile(result_path):
-            sys.exit(finished.returncode or "git burn: the program ended before it could be measured")
+            sys.exit(finished.returncode or "cost-blame: the program ended before it could be measured")
         with open(result_path, encoding="utf-8") as source:
             result = json.load(source)
     print(json.dumps(result_for_json(result), indent=2))
@@ -1173,8 +1173,8 @@ def run_arguments(options):
 def choose_python(options):
     """Finds the Python that has the project's packages. Returns None for other languages.
 
-    git burn may be installed with a Python of its own, which does not have them. Also takes the
-    word `python` off the command, as in `git burn python app.py`.
+    cost-blame may be installed with a Python of its own, which does not have them. Also takes the
+    word `python` off the command, as in `cost-blame python app.py`.
     """
     named_python = None
     if re.fullmatch(r"python[\d.]*", os.path.basename(options.target)):
@@ -1219,7 +1219,7 @@ def choose_python(options):
 
 
 def has_own_environment():
-    """Whether git burn was installed on its own, with pipx, `uv tool` or uvx."""
+    """Whether cost-blame was installed on its own, with pipx, `uv tool` or uvx."""
     is_tool = any(os.path.exists(os.path.join(sys.prefix, name))
                   for name in ("pipx_metadata.json", "uv-receipt.toml"))
     return is_tool or os.path.join("uv", "archive-") in sys.prefix
@@ -1240,7 +1240,7 @@ UNSUPPORTED_RUNNERS = {
 def language_of(target):
     if target in UNSUPPORTED_RUNNERS and not os.path.exists(target):
         fail(f"cannot measure `{target}`. Give the file it runs instead, such as: "
-             "git burn app.ts")
+             "git cost-blame app.ts")
     if target == "node" or target.endswith(JAVASCRIPT_ENDINGS):
         return "node"
     if target == "go" or target.endswith(".go"):
@@ -1249,7 +1249,7 @@ def language_of(target):
         return "rust"
     if os.path.isdir(target):
         if os.path.isfile(os.path.join(target, "Cargo.toml")):
-            fail("for Rust, type what you would normally run, such as: git burn cargo run")
+            fail("for Rust, type what you would normally run, such as: git cost-blame cargo run")
         if any(name.endswith(".go") for name in os.listdir(target)):
             return "go"
     return "python"
@@ -1325,7 +1325,7 @@ def run_other_language(language, options, paths, destination, history_path, mach
     measure = {"node": measure_node, "go": measure_go, "rust": measure_rust}[language]
     reader.checkout = options.copy_of
     reader.scratch = options.scratch
-    folder = os.path.realpath(tempfile.mkdtemp(prefix="git-burn-run-", dir=options.scratch))
+    folder = os.path.realpath(tempfile.mkdtemp(prefix="cost-blame-run-", dir=options.scratch))
     try:
         exit_code = measure(options.target, options.target_arguments, reader, folder)
     finally:
@@ -1448,7 +1448,7 @@ class SystemLibrary:
         return IN_SYSTEM if is_working else UNCLEAR
 
 
-V8_WRITING_LOG = 9  # what V8 says it is doing while it writes the log git burn asked for
+V8_WRITING_LOG = 9  # what V8 says it is doing while it writes the log cost-blame asked for
 V8_POSITION = re.compile(r"C(\d+)O(\d+)(?:I(\d+))?")
 V8_INLINED_CALL = re.compile(r"F(-?\d+)O(-?\d+)(?:I(\d+))?")
 V8_ESCAPE = re.compile(r"\\x([0-9A-Fa-f]{2})|\\u([0-9A-Fa-f]{4})|\\(.)")
@@ -1460,7 +1460,7 @@ def measure_node(target, arguments, reader, folder):
     hook_path = os.path.join(folder, "hook.cjs")
     with open(hook_path, "w") as hook:
         hook.write(NODE_HOOK)
-    node = find_program("node", "git burn needs it to run JavaScript.")
+    node = find_program("node", "cost-blame needs it to run JavaScript.")
     compiler_flags = []
     for flag in ("--no-maglev", "--no-sparkplug"):  # older versions do not know both
         if subprocess.run([node, flag, "--version"], capture_output=True).returncode == 0:
@@ -1811,42 +1811,42 @@ GO_TOKEN = re.compile(
     r"|(?P<package>\bpackage\s+main\b)"
     r"|(?P<main>^func\s+main\s*\(\s*\))"
     r"|(?P<exit>(?<![\w.])os\.Exit\()", re.DOTALL | re.MULTILINE)
-GO_IMPORTS = '; import (gitBurnOS "os"; gitBurnPprof "runtime/pprof"; gitBurnSync "sync")'
+GO_IMPORTS = '; import (costBlameOS "os"; costBlamePprof "runtime/pprof"; costBlameSync "sync")'
 GO_WRAPPER = """
 
-var gitBurnFinish gitBurnSync.Once
-var gitBurnOutput *gitBurnOS.File
+var costBlameFinish costBlameSync.Once
+var costBlameOutput *costBlameOS.File
 
-func gitBurnStop() {
-	gitBurnFinish.Do(func() {
-		gitBurnPprof.StopCPUProfile()
-		gitBurnOutput.Close()
+func costBlameStop() {
+	costBlameFinish.Do(func() {
+		costBlamePprof.StopCPUProfile()
+		costBlameOutput.Close()
 	})
 }
 
-func gitBurnExit(exit func(int), code int) {
-	gitBurnStop()
+func costBlameExit(exit func(int), code int) {
+	costBlameStop()
 	exit(code)
 }
 
 func main() {
-	output, err := gitBurnOS.Create(gitBurnOS.Getenv("GIT_BURN_PROFILE"))
+	output, err := costBlameOS.Create(costBlameOS.Getenv("COST_BLAME_PROFILE"))
 	if err != nil {
 		panic(err)
 	}
-	gitBurnOS.Unsetenv("GIT_BURN_PROFILE")
-	gitBurnOutput = output
-	if err := gitBurnPprof.StartCPUProfile(output); err != nil {
+	costBlameOS.Unsetenv("COST_BLAME_PROFILE")
+	costBlameOutput = output
+	if err := costBlamePprof.StartCPUProfile(output); err != nil {
 		panic(err)
 	}
-	defer gitBurnStop()
-	gitBurnMain()
+	defer costBlameStop()
+	costBlameMain()
 }
 """
 
 
 def measure_go(target, arguments, reader, folder):
-    go = find_program("go", "git burn needs it to build Go.")
+    go = find_program("go", "cost-blame needs it to build Go.")
     if target != "go":
         action = "run"
         if not target.endswith(".go") and not os.path.isabs(target):
@@ -1872,14 +1872,14 @@ def measure_go(target, arguments, reader, folder):
                  *flags, "-trimpath=false", *package]
         if subprocess.run(build, stdout=sys.stderr).returncode != 0:
             fail("go could not build it")
-        environment = {**os.environ, "GIT_BURN_PROFILE": profile}
+        environment = {**os.environ, "COST_BLAME_PROFILE": profile}
         exit_code, cpu_seconds = run_program([program, *program_arguments], environment)
     else:
-        fail("for Go, use `go run` or `go test`, such as: git burn go run .")
+        fail("for Go, use `go run` or `go test`, such as: git cost-blame go run .")
 
     if not os.path.isfile(profile) or os.path.getsize(profile) == 0:
         if exit_code != 0:
-            print("git burn: nothing was measured, because the program ended early",
+            print("cost-blame: nothing was measured, because the program ended early",
                   file=sys.stderr)
             sys.exit(exit_code)
         fail("the program ended without finishing its profile. It may have called os.Exit "
@@ -1889,7 +1889,7 @@ def measure_go(target, arguments, reader, folder):
     # Go leaves out what ran before main(), and on macOS drops samples of busy threads.
     reader.total = max(reader.total, cpu_seconds)
     if samples < FEW_GO_SAMPLES:
-        print(f"git burn: only {samples} sample(s), because Go takes 100 a second. Give the "
+        print(f"cost-blame: only {samples} sample(s), because Go takes 100 a second. Give the "
               "program more work for a useful result.", file=sys.stderr)
     return exit_code
 
@@ -1914,7 +1914,7 @@ def split_go_run(arguments):
     while index < len(arguments) and arguments[index].startswith("-"):
         flag = arguments[index].replace("--", "-", 1).split("=")[0]
         if flag in GO_FLAGS_REFUSED:
-            fail(f"git burn does not work with go run {flag}")
+            fail(f"cost-blame does not work with go run {flag}")
         has_separate_value = flag in GO_FLAGS_WITH_VALUE and "=" not in arguments[index]
         index += 2 if has_separate_value else 1
     end = index
@@ -1922,7 +1922,7 @@ def split_go_run(arguments):
         end += 1
     end = max(end, index + 1)
     if index >= len(arguments):
-        fail("which Go program? For the current folder: git burn go run .")
+        fail("which Go program? For the current folder: git cost-blame go run .")
     return arguments[:index], arguments[index:end], arguments[end:]
 
 
@@ -1969,9 +1969,9 @@ def wrap_go_code(code):
         if match["package"] and has_main:
             return match[0] + GO_IMPORTS
         if match["main"]:
-            return "func gitBurnMain()"
+            return "func costBlameMain()"
         if match["exit"]:
-            return "gitBurnExit(os.Exit, "
+            return "costBlameExit(os.Exit, "
         return match[0]
     changed = GO_TOKEN.sub(replace, code)
     return (changed + GO_WRAPPER if has_main else changed), has_main
@@ -2367,10 +2367,10 @@ static void prepare_signals(void) {
 #endif
 
 __attribute__((constructor)) static void start(void) {
-  const char *path = getenv("GIT_BURN_PROFILE");
+  const char *path = getenv("COST_BLAME_PROFILE");
   if (!path) return;
   output = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-  unsetenv("GIT_BURN_PROFILE");
+  unsetenv("COST_BLAME_PROFILE");
 #ifdef __APPLE__
   unsetenv("DYLD_INSERT_LIBRARIES"); /* programs it starts are not measured */
 #else
@@ -2394,13 +2394,13 @@ __attribute__((destructor)) static void finish(void) {
 
 
 def measure_rust(_target, arguments, reader, folder):
-    cargo = find_program("cargo", "git burn needs it to build Rust.")
+    cargo = find_program("cargo", "cost-blame needs it to build Rust.")
     compiler = find_program("cc", "Rust needs a C compiler too.")
     toolchain = []
     if arguments and arguments[0].startswith("+"):
         toolchain, arguments = arguments[:1], arguments[1:]
     if not arguments or arguments[0] not in ("run", "r"):
-        fail("for Rust, use `cargo run`, such as: git burn cargo run --release")
+        fail("for Rust, use `cargo run`, such as: git cost-blame cargo run --release")
     split = arguments.index("--") if "--" in arguments else len(arguments)
     flags, program_arguments = arguments[1:split], arguments[split + 1:]
 
@@ -2419,7 +2419,7 @@ def measure_rust(_target, arguments, reader, folder):
     profile = os.path.join(folder, "samples.txt")
     preload = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
     environment = {**os.environ, **cargo_variables, preload: library,
-                   "GIT_BURN_PROFILE": profile}
+                   "COST_BLAME_PROFILE": profile}
     exit_code, reader.total = run_program([executable, *program_arguments], environment)
     read_rust_samples(profile, executable, exit_code, reader)
     return exit_code
@@ -2452,7 +2452,7 @@ def build_rust(cargo, flags, reader):
         elif flag.startswith("--manifest-path="):
             manifest = [flag]
     if not has_profile:
-        print("git burn: measuring the --release build, as debug builds are far slower",
+        print("cost-blame: measuring the --release build, as debug builds are far slower",
               file=sys.stderr)
         flags = ["--release", *flags]
     located = subprocess.run(
@@ -2647,11 +2647,11 @@ def run_report(result, limit, use_color=False):
     total = format_cost(result["total"], result["unit"]) + missed_peak_note(result["missed_peak"])
     if "dollars_per_second" in result:
         dollars = format_dollars(result["total"] * result["dollars_per_second"])
-        heading = f"git burn: {dollars}, from {total} of CPU time a run"
+        heading = f"cost-blame: {dollars}, from {total} of CPU time a run"
     elif result["unit"] == "bytes":
-        heading = f"git burn: {total} held at the peak"
+        heading = f"cost-blame: {total} held at the peak"
     else:
-        heading = f"git burn: {total} of CPU time"
+        heading = f"cost-blame: {total} of CPU time"
     rows = [heading, *line_report(result, limit, use_color)]
     if result["unit"] == "seconds" and result["total"] < SHORT_RUN and not result["is_rough"]:
         rows.append("  This was a short run, so small lines are uncertain. Give it more work.")
@@ -2894,7 +2894,7 @@ def remember_machine(name):
     if key != NO_MACHINE and key not in machines:
         close = difflib.get_close_matches(key, machines, n=3)
         hint = f" Did you mean {' or '.join(close)}?" if close else ""
-        return f"there is no price for {printable(name)}.{hint} To see every machine: git burn machines"
+        return f"there is no price for {printable(name)}.{hint} To see every machine: git cost-blame machines"
     saved = subprocess.run(["git", "config", "--global", MACHINE_SETTING, key], capture_output=True,
                            encoding="utf-8", errors="replace")
     if saved.returncode != 0:
@@ -2910,7 +2910,7 @@ def ask_for_machine():
     print("\nWhich machine does your code run on?\n"
           f"{looks}\n\n"
           f"  Enter          {default}\n"
-          "  a name         such as m7i.large or aws-lambda (all of them: git burn machines)\n"
+          "  a name         such as m7i.large or aws-lambda (all of them: git cost-blame machines)\n"
           "  none           CPU time only, no dollars\n", file=sys.stderr)
     for _attempt in range(3):
         print("Machine: ", end="", file=sys.stderr, flush=True)
@@ -2921,7 +2921,7 @@ def ask_for_machine():
             return
         problem = remember_machine(answer)
         if problem is None:
-            print("Saved. To change it: git burn machine\n", file=sys.stderr)
+            print("Saved. To change it: git cost-blame machine\n", file=sys.stderr)
             return
         print(problem, file=sys.stderr)
 
@@ -2934,7 +2934,7 @@ def ask_once_for_machine(root):
 
 def command_machine(arguments):
     parser = argparse.ArgumentParser(
-        prog="git burn machine",
+        prog="git cost-blame machine",
         description="The machine your code runs on, which the dollars are worked out for. Saved for "
                     "all your projects. For one project only: git config "
                     f"{MACHINE_SETTING} m7i.large")
@@ -2944,7 +2944,7 @@ def command_machine(arguments):
         problem = remember_machine(options.name)
         if problem:
             fail(problem)
-        print(f"git burn now uses {machine_key(options.name)}.")
+        print(f"cost-blame now uses {machine_key(options.name)}.")
         return
     chosen = git("config", "--get", MACHINE_SETTING, check=False).strip()
     print(f"Chosen machine: {chosen}" if chosen else "No machine chosen yet.")
@@ -2973,7 +2973,7 @@ def choose_machine(root, options):
             close = difflib.get_close_matches(key, machines, n=3)
             hint = f" Did you mean {' or '.join(close)}?" if close else ""
             fail(f"there is no price for {printable(wanted)}.{hint} "
-                 "To see every machine: git burn machines")
+                 "To see every machine: git cost-blame machines")
     else:
         key = detected or STAND_INS.get(provider, STAND_INS["AWS"])
     return {"key": key, **machines[key], "detected": detected, "computer": computer,
@@ -2998,12 +2998,12 @@ def price_note(machine):
             f"({describe_price(machine)}).\nCPU time only, at this computer's speed.")
     if machine["detected"] is None:
         note += f"\nThere is no price for {printable(machine['computer'] or 'this computer')} itself."
-    return note + "\nTo change the machine: git burn machine"
+    return note + "\nTo change the machine: git cost-blame machine"
 
 
 def command_machines(arguments):
     parser = argparse.ArgumentParser(
-        prog="git burn machines", description="Lists the machines that --machine knows. "
+        prog="git cost-blame machines", description="Lists the machines that --machine knows. "
         f"To always use one: git config --global {MACHINE_SETTING} m7i.large")
     parser.add_argument("words", nargs="*", help="only names that contain these")
     options = parser.parse_args(arguments)
@@ -3034,7 +3034,7 @@ def command_machines(arguments):
             print("\n".join(textwrap.wrap(" ".join(families), 78, initial_indent="  ",
                                           subsequent_indent="  ", break_on_hyphens=False)))
             print(f"  {len(rows)} machines. For their prices: "
-                  f"git burn machines {next(iter(families))}")
+                  f"git cost-blame machines {next(iter(families))}")
         else:
             print("\n".join(rows))
     if not found_any:
@@ -3073,7 +3073,7 @@ def add_price_options(parser):
     parser.add_argument("--dollars", action="store_true",
                         help=f"what {RUNS_PRICED_BY_DEFAULT:,} runs cost on this computer")
     parser.add_argument("--machine", help="dollars on this machine, such as m7i.large "
-                                          "(to see them all: git burn machines)")
+                                          "(to see them all: git cost-blame machines)")
 
 
 def new_version(entry, code):
@@ -3325,7 +3325,7 @@ def paint(text, share_of_highest, colors, use_color):
 
 def command_commits(arguments):
     parser = argparse.ArgumentParser(
-        prog="git burn --commits", usage="git burn --commits [COUNT] [options] program ...",
+        prog="git cost-blame --commits", usage="git cost-blame --commits [COUNT] [options] program ...",
         description=f"Measures the last COUNT commits (default: {COMMITS_BY_DEFAULT}) and writes a "
                     "heatmap. Options go before the program; anything after it is passed to it. "
                     f"To change the default: git config --global {COMMITS_SETTING} 10")
@@ -3381,7 +3381,7 @@ def command_commits(arguments):
 
     measured = []
     biggest_rise = None
-    session = os.path.realpath(tempfile.mkdtemp(prefix="git-burn-"))
+    session = os.path.realpath(tempfile.mkdtemp(prefix="cost-blame-"))
     lacks_script = False
     try:
         for position, (commit, subject) in enumerate(commits, start=1):
@@ -3411,7 +3411,7 @@ def command_commits(arguments):
                     f"No clear rise: {rise[1]['commit'][:7]} did not look more expensive when run again."
                     "\nFor a cleaner heatmap, close other programs.")
     except KeyboardInterrupt:
-        print("\ngit burn: stopped. The temporary copy was removed.", file=sys.stderr)
+        print("\ncost-blame: stopped. The temporary copy was removed.", file=sys.stderr)
         sys.exit(130)
     finally:
         remove_folder(session)
@@ -3435,7 +3435,7 @@ def command_commits(arguments):
     if not any(version["code"] for version in versions):
         fail(f"{file_to_draw} is not in any measured commit")
     output_path = os.path.abspath(
-        options.output or os.path.basename(file_to_draw) + ".burn.html")
+        options.output or os.path.basename(file_to_draw) + ".cost.html")
     data = map_data(root, file_to_draw, versions, options, machine)
     write_map(data, output_path)
     if file_to_draw != script_path and not options.file:
@@ -3603,7 +3603,7 @@ def confirm_commits(options, root, commits):
           f"  {command}\n\n"
           "Anything it sends or deletes happens every run.")
     if options.count is None:
-        print("More commits: git burn --commits 10 ...")
+        print("More commits: git cost-blame --commits 10 ...")
     if len(commits) > 1:
         print(f"Up to {2 * RUNS_TO_CHECK_A_RISE} more runs confirm a rise.")
     if options.mem:
@@ -3782,7 +3782,7 @@ def run_quietly(command, folder, output_path, printed_path=os.devnull):
 
 
 def run_and_measure(command, folder, scratch, printed_path=os.devnull):
-    """Runs git burn on one version of the program. Returns (result, problem)."""
+    """Runs cost-blame on one version of the program. Returns (result, problem)."""
     result_path = os.path.join(scratch, RESULT_FILE)
     if os.path.exists(result_path):
         os.remove(result_path)
@@ -3847,7 +3847,7 @@ def last_line(text):
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
         return ""
-    return lines[-1].replace("git burn: ", "", 1)[:200]
+    return lines[-1].replace("cost-blame: ", "", 1)[:200]
 
 
 def cost_of_files(commits):
@@ -3874,12 +3874,12 @@ def remove_folder(folder):
     with IgnoredSignals():
         shutil.rmtree(folder, ignore_errors=True)
         if os.path.exists(folder):
-            print(f"\ngit burn: could not remove {folder}", file=sys.stderr)
+            print(f"\ncost-blame: could not remove {folder}", file=sys.stderr)
 
 
 def command_compare(arguments):
     parser = argparse.ArgumentParser(
-        prog="git burn compare",
+        prog="git cost-blame compare",
         description="Runs your program as it is now and as it was in a commit, taking turns, and "
                     "says whether it really got cheaper. Options go before the program.")
     parser.add_argument("--with", dest="commit", default="HEAD",
@@ -3929,7 +3929,7 @@ def command_compare(arguments):
         ask_to_continue()
 
     clean_up_when_stopped()
-    session = os.path.realpath(tempfile.mkdtemp(prefix="git-burn-"))
+    session = os.path.realpath(tempfile.mkdtemp(prefix="cost-blame-"))
     folder = os.path.join(session, commit[:12])
     os.makedirs(folder)
     worktree = copy_path_for(root, folder)
@@ -3959,7 +3959,7 @@ def command_compare(arguments):
                 print(f"{name} {format_cost(result['total'], 'seconds')}  ", end="", flush=True)
             print(flush=True)
     except KeyboardInterrupt:
-        print("\ngit burn: stopped. The temporary copy was removed.", file=sys.stderr)
+        print("\ncost-blame: stopped. The temporary copy was removed.", file=sys.stderr)
         sys.exit(130)
     finally:
         remove_worktree(root, worktree, folder)
@@ -4030,24 +4030,24 @@ def comparison_verdict(before, now):
 
 def agent_setups():
     """The coding agents on this computer, and how each of them adds a plugin."""
-    git_burn = shutil.which("git-burn") or os.path.realpath(__file__)
-    server = {"command": git_burn, "args": ["mcp"]}
-    repo = os.environ.get("GIT_BURN_REPO", GITHUB_REPO)
+    cost_blame = shutil.which("git-cost-blame") or os.path.realpath(__file__)
+    server = {"command": cost_blame, "args": ["mcp"]}
+    repo = os.environ.get("COST_BLAME_REPO", GITHUB_REPO)
     if os.path.isdir(repo):
         repo = os.path.abspath(repo)
     repo_address = repo if os.path.isdir(repo) else f"https://github.com/{repo}"
     commands_by_agent = {
         "Claude": [["claude", "plugin", "marketplace", "add", repo],
-                   ["claude", "plugin", "install", "git-burn@git-burn"]],
+                   ["claude", "plugin", "install", "cost-blame@cost-blame"]],
         "Codex": [["codex", "plugin", "marketplace", "add", repo],
-                  ["codex", "plugin", "add", "git-burn@git-burn"]],
+                  ["codex", "plugin", "add", "cost-blame@cost-blame"]],
         "GitHub Copilot": [["copilot", "plugin", "marketplace", "add", repo],
-                           ["copilot", "plugin", "install", "git-burn@git-burn"]],
+                           ["copilot", "plugin", "install", "cost-blame@cost-blame"]],
         # Gemini refuses to install what is already there, so then it is updated.
-        "Gemini": [["gemini", "extensions", "update", "git-burn"]]
-                  if os.path.isdir(os.path.expanduser("~/.gemini/extensions/git-burn"))
+        "Gemini": [["gemini", "extensions", "update", "cost-blame"]]
+                  if os.path.isdir(os.path.expanduser("~/.gemini/extensions/cost-blame"))
                   else [["gemini", "extensions", "install", repo_address]],
-        "VS Code": [["code", "--add-mcp", json.dumps({"name": "git-burn", **server})]]}
+        "VS Code": [["code", "--add-mcp", json.dumps({"name": "cost-blame", **server})]]}
     found = {agent: commands for agent, commands in commands_by_agent.items()
              if shutil.which(commands[0][0])}
     cursor_folder = os.path.expanduser("~/.cursor")
@@ -4057,8 +4057,8 @@ def agent_setups():
 
 def command_setup(arguments):
     parser = argparse.ArgumentParser(
-        prog="git burn setup",
-        description="Adds git burn to the coding agents on this computer: Claude, Codex, GitHub "
+        prog="git cost-blame setup",
+        description="Adds cost-blame to the coding agents on this computer: Claude, Codex, GitHub "
                     "Copilot, Gemini, VS Code and Cursor.")
     parser.add_argument("--yes", action="store_true", help="do not ask first")
     parser.add_argument("--machine", help="the machine your code runs on, such as m7i.large")
@@ -4070,12 +4070,12 @@ def command_setup(arguments):
     elif not options.yes:
         ask_once_for_machine(".")
     if not git("config", "--get", MACHINE_SETTING, check=False).strip():
-        print(f"Ask the user which machine their code runs on, then: git burn machine NAME\n"
+        print(f"Ask the user which machine their code runs on, then: git cost-blame machine NAME\n"
               f"Until then dollars are not shown. This computer: {default_machine()[0]}\n")
     found, cursor_settings, server = agent_setups()
     if not found and cursor_settings is None:
         fail(f"found no coding agent here. For others, see https://github.com/{GITHUB_REPO}#agents")
-    print("This adds git burn to the coding agents on this computer:\n")
+    print("This adds cost-blame to the coding agents on this computer:\n")
     for agent, commands in found.items():
         for command in commands:
             print(f"  {agent}: {shlex.join(command)}")
@@ -4087,7 +4087,7 @@ def command_setup(arguments):
 
     problems = {}
     # From an empty folder, so that no agent takes the user's project for something to set up or trust.
-    with tempfile.TemporaryDirectory(prefix="git-burn-") as empty_folder:
+    with tempfile.TemporaryDirectory(prefix="cost-blame-") as empty_folder:
         for agent, commands in found.items():
             # Only the last command counts: adding a marketplace that is already there can fail.
             for command in commands:
@@ -4114,10 +4114,10 @@ def add_to_cursor(settings_path, server):
         try:
             with open(settings_path, encoding="utf-8") as source:
                 settings = json.load(source)
-            settings.setdefault("mcpServers", {})["git-burn"] = server
+            settings.setdefault("mcpServers", {})["cost-blame"] = server
         except (OSError, ValueError, AttributeError, TypeError):
             return f"{settings_path} could not be read, so it was not changed"
-    settings.setdefault("mcpServers", {})["git-burn"] = server
+    settings.setdefault("mcpServers", {})["cost-blame"] = server
     settings_path = os.path.realpath(settings_path)
     descriptor, new_path = tempfile.mkstemp(dir=os.path.dirname(settings_path))  # only for this user
     with os.fdopen(descriptor, "w", encoding="utf-8") as output:
@@ -4228,7 +4228,7 @@ class ToolProblem(Exception):
 
 
 class McpServer:
-    """Lets coding agents use git burn, through JSON messages on standard input and output.
+    """Lets coding agents use cost-blame, through JSON messages on standard input and output.
 
     Clients from before July 2026 start with `initialize`. Newer ones do not, and name the
     protocol version in every request. This answers both.
@@ -4348,7 +4348,7 @@ class McpServer:
         except ToolProblem as problem:
             text, is_error = str(problem), True
         except Exception as error:  # the server must go on, and the agent should know
-            text, is_error = f"git burn itself failed: {type(error).__name__}: {error}", True
+            text, is_error = f"cost-blame itself failed: {type(error).__name__}: {error}", True
         finally:
             del self.calls[request_id]
         if not call.cancelled.is_set():
@@ -4406,7 +4406,7 @@ def check_tool_arguments(tool, arguments):
 
 
 class ToolCall:
-    """One request from an agent. Each runs git burn's own commands in a separate process."""
+    """One request from an agent. Each runs cost-blame's own commands in a separate process."""
 
     def __init__(self, server, name, arguments, progress_token, cancelled):
         self.server = server
@@ -4422,13 +4422,13 @@ class ToolCall:
             problem = remember_machine(self.arguments["machine"])
             if problem:
                 raise ToolProblem(problem)
-            return f"Saved. git burn now uses {machine_key(self.arguments['machine'])}."
+            return f"Saved. cost-blame now uses {machine_key(self.arguments['machine'])}."
         directory = self.arguments.get("directory") or self.usual_directory()
         if not os.path.isdir(directory):
             raise ToolProblem(f"There is no folder {directory}")
         if self.arguments["command"][0].startswith("-"):
             raise ToolProblem("The command must start with a program or a file")
-        with tempfile.TemporaryDirectory(prefix="git-burn-") as folder:
+        with tempfile.TemporaryDirectory(prefix="cost-blame-") as folder:
             self.folder = os.path.realpath(folder)
             if self.name == "measure":
                 answer = self.measure(directory)
@@ -4448,7 +4448,7 @@ class ToolCall:
         project = os.environ.get("CLAUDE_PROJECT_DIR")
         if project:
             return project
-        if os.environ.get("GIT_BURN_ASK_FOR_FOLDER"):
+        if os.environ.get("COST_BLAME_ASK_FOR_FOLDER"):
             # Codex starts a plugin in the plugin's own folder, so this cannot be guessed.
             raise ToolProblem("Pass directory: the full path of the project to run this in")
         return os.getcwd()
@@ -4457,7 +4457,7 @@ class ToolCall:
         flags = ["--mem"] if self.arguments["memory"] else []
         if self.arguments.get("machine"):
             flags.append(f"--machine={self.arguments['machine']}")
-        self.git_burn(["run", *flags, "--scratch", self.folder, *self.arguments["command"]],
+        self.cost_blame(["run", *flags, "--scratch", self.folder, *self.arguments["command"]],
                       directory)
         result_path = os.path.join(self.folder, RESULT_FILE)
         if not os.path.isfile(result_path):
@@ -4467,7 +4467,7 @@ class ToolCall:
         return "\n".join(run_report(result, LINES_AFTER_RUN))
 
     def compare(self, directory):
-        return self.git_burn(
+        return self.cost_blame(
             ["compare", "--yes", f"--runs={self.arguments['runs']}",
              f"--with={self.arguments['commit']}", *self.arguments["command"]], directory)
 
@@ -4477,16 +4477,16 @@ class ToolCall:
                                  cwd=directory, capture_output=True, encoding="utf-8")
         if located.returncode != 0:
             raise ToolProblem(f"{directory} is not in a git repo")
-        burn_folder = os.path.join(located.stdout.strip(), "burn")
-        os.makedirs(burn_folder, exist_ok=True)
+        cost_folder = os.path.join(located.stdout.strip(), "cost-blame")
+        os.makedirs(cost_folder, exist_ok=True)
         keep_flag = ["--keep-script"] if self.arguments["use_current_script"] else []
         count = [str(self.arguments["commits"])] if "commits" in self.arguments else []
-        return self.git_burn(
+        return self.cost_blame(
             ["--commits", *count, "--yes", *keep_flag,
-             "--output", os.path.join(burn_folder, "heatmap.html"), *self.arguments["command"]], directory)
+             "--output", os.path.join(cost_folder, "heatmap.html"), *self.arguments["command"]], directory)
 
-    def git_burn(self, arguments, directory):
-        """Runs a git burn command and returns what it printed."""
+    def cost_blame(self, arguments, directory):
+        """Runs a cost-blame command and returns what it printed."""
         printed_path = os.path.join(self.folder, "tool-printed.txt")
         errors_path = os.path.join(self.folder, "tool-errors.txt")
         environment = {**os.environ, "PWD": directory, "PYTHONIOENCODING": "utf-8"}
@@ -4534,7 +4534,7 @@ class ToolCall:
 
 
 def stop_politely(process):
-    """Lets git burn stop the program and remove its temporary copies before it goes."""
+    """Lets cost-blame stop the program and remove its temporary copies before it goes."""
     if process.poll() is None:
         process.terminate()
         try:
@@ -4560,7 +4560,7 @@ MAP_PAGE = r'''<!DOCTYPE html>
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>git burn map</title>
+<title>cost-blame map</title>
 <style>
 :root{color-scheme:dark;--page:#0b0b0b;--surface:#141414;--ink:#efefef;--muted:#9c9c9c;--line:#303030}
 *{box-sizing:border-box}
@@ -5048,7 +5048,7 @@ def move_commits_first(arguments):
     program, options = arguments[:position], arguments[position + 1:]
     is_only_options = all(word.startswith("-") for word in options[1:])
     if options and not is_only_options:
-        fail("put --commits first: git burn --commits 5 [options] program ...")
+        fail("put --commits first: git cost-blame --commits 5 [options] program ...")
     return options + program
 
 
@@ -5057,7 +5057,7 @@ def main():
     if not arguments or arguments[0] in ("-h", "--help", "help"):
         print(__doc__.strip())
     elif arguments[0] == "--version":
-        print(f"git burn {VERSION}")
+        print(f"cost-blame {VERSION}")
     elif arguments[0] == "run":
         command_run(arguments[1:])
     elif arguments[0] == "machine":

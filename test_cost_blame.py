@@ -15,12 +15,12 @@ import unicodedata
 import unittest
 from unittest import mock
 
-TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "git-burn")
+TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "git-cost-blame")
 
 
 def load_tool():
-    loader = importlib.machinery.SourceFileLoader("git_burn", TOOL)
-    burn = importlib.util.module_from_spec(importlib.util.spec_from_loader("git_burn", loader))
+    loader = importlib.machinery.SourceFileLoader("cost_blame", TOOL)
+    burn = importlib.util.module_from_spec(importlib.util.spec_from_loader("cost_blame", loader))
     loader.exec_module(burn)
     return burn
 
@@ -55,11 +55,11 @@ class RepoTest(unittest.TestCase):
                        "commit", "-qm", "add")
 
     def profile(self, kind):
-        with open(os.path.join(self.folder.name, ".git", "burn", kind + ".json")) as source:
+        with open(os.path.join(self.folder.name, ".git", "cost-blame", kind + ".json")) as source:
             return json.load(source)
 
     def map_data(self, name):
-        with open(os.path.join(self.folder.name, name + ".burn.html")) as source:
+        with open(os.path.join(self.folder.name, name + ".cost.html")) as source:
             page = source.read()
         self.assertEqual(page.count("</script>"), 1)
         return json.loads(page.split("const DATA = ")[1].split(";\nconst RAMP")[0])
@@ -81,7 +81,7 @@ class GitBurnTest(RepoTest):
             hashing, looping = json.load(source)
         lines = self.profile("cpu")["files"]["work.py"]["lines"]
         self.assertAlmostEqual(lines["4"] / hashing, 1, delta=0.1)
-        # The script's own clock includes the overhead of git burn, which the result leaves out.
+        # The script's own clock includes the overhead of cost-blame, which the result leaves out.
         self.assertAlmostEqual(lines["6"] / looping, 0.95, delta=0.12)
 
     def test_blames_the_slow_line_and_not_the_end_of_the_loop(self):
@@ -135,7 +135,7 @@ class GitBurnTest(RepoTest):
         def dollars(*options):
             result = self.burn(*options, "work.py")
             self.assertEqual(result.returncode, 0, result.stderr)
-            shown = re.search(r"git burn: \$([\d.,]+), from", result.stderr)[1]
+            shown = re.search(r"cost-blame: \$([\d.,]+), from", result.stderr)[1]
             return float(shown.replace(",", "")), self.profile("cpu")["total"], result.stderr
         # m7i.large has 2 CPUs, so one CPU for an hour is half of its price.
         machines = self.burn("machines", "m7i.large").stdout
@@ -145,8 +145,8 @@ class GitBurnTest(RepoTest):
         self.assertAlmostEqual(shown / (seconds / 3600 * half * 1e6), 1, delta=0.02)
         self.assertIn("1,000,000 runs on m7i.large", text)
 
-        self.shell("git", "config", "burn.machine", "Standard_D2s_v5")
-        self.shell("git", "config", "burn.runs", "1e9")
+        self.shell("git", "config", "cost-blame.machine", "Standard_D2s_v5")
+        self.shell("git", "config", "cost-blame.runs", "1e9")
         self.assertIn("1,000,000,000 runs on D2s_v5", dollars("--dollars")[2])
         self.assertIn("on AWS Lambda", dollars("--machine", "aws-lambda")[2])
         self.assertIn("d2as_v5", self.burn("machines", "das_v5").stdout)
@@ -264,11 +264,11 @@ class GitBurnTest(RepoTest):
         self.assertEqual(measured("--yes", "app.py", "7"), 3)
         self.assertEqual(measured("2", "--yes", "app.py"), 2)
         self.assertEqual(measured("--yes", "2", "app.py", "7"), 2)
-        self.shell("git", "config", "burn.commits", "4")
+        self.shell("git", "config", "cost-blame.commits", "4")
         self.assertEqual(measured("--yes", "app.py"), 4)
         self.assertEqual(measured("1", "--yes", "app.py"), 1)
-        self.shell("git", "config", "burn.commits", "lots")
-        self.assertIn("burn.commits is lots", self.burn("--commits", "--yes", "app.py").stderr)
+        self.shell("git", "config", "cost-blame.commits", "lots")
+        self.assertIn("cost-blame.commits is lots", self.burn("--commits", "--yes", "app.py").stderr)
         self.assertIn("between 1 and", self.burn("--commits", "0", "--yes", "app.py").stderr)
         self.assertIn("required", self.burn("--commits", "5").stderr)
 
@@ -323,7 +323,7 @@ class GitBurnTest(RepoTest):
         self.assertIn("No clear rise", result.stdout, result.stderr)
         self.assertNotIn("Biggest rise", result.stdout)
         self.assertIn(os.path.getsize(runs), range(4, 11))  # it stops once the two overlap
-        with open(os.path.join(self.folder.name, ".git", "burn", "history.json")) as source:
+        with open(os.path.join(self.folder.name, ".git", "cost-blame", "history.json")) as source:
             totals = [entry["total"] for entry in json.load(source)]
         self.assertLess(max(totals), 3 * min(totals))  # the slow run is not in the heatmap
         self.write("app.py", "for n in range(400_000): n * n\n")
@@ -339,7 +339,7 @@ class GitBurnTest(RepoTest):
     def test_versions_match(self):
         with open(os.path.join(os.path.dirname(TOOL), "pyproject.toml")) as source:
             version = re.search(r'^version = "(.*)"', source.read(), re.MULTILINE)[1]
-        self.assertEqual(self.burn("--version").stdout, f"git burn {version}\n")
+        self.assertEqual(self.burn("--version").stdout, f"cost-blame {version}\n")
         for plugin in (".claude-plugin", ".codex-plugin"):
             with open(os.path.join(os.path.dirname(TOOL), plugin, "plugin.json")) as source:
                 self.assertEqual(json.load(source)["version"], version)
@@ -423,7 +423,7 @@ class MemrayTest(MemoryTest):
             for result in (first, second):
                 self.assertIn("28.6 MB", result.stderr)
                 self.assertNotIn("the slow way", result.stderr)
-            folder = os.path.join(home, ".local", "share", "git-burn")
+            folder = os.path.join(home, ".local", "share", "cost-blame")
             self.assertEqual(len(os.listdir(folder)), 1)
 
     def test_refuses_a_file_that_was_changed(self):
@@ -482,7 +482,7 @@ class CommitsTest(RepoTest):
         """Everything --commits must not change: files, branch and staged edits."""
         contents = {}
         for name in os.listdir(self.folder.name):
-            if name != ".git" and not name.endswith(".burn.html"):
+            if name != ".git" and not name.endswith(".cost.html"):
                 with open(os.path.join(self.folder.name, name)) as source:
                     contents[name] = source.read()
         head = self.shell("git", "rev-parse", "--symbolic-full-name", "HEAD").stdout
@@ -511,7 +511,7 @@ class CommitsTest(RepoTest):
         result = self.commits("3", "--yes", "--machine", "aws-lambda", "work.py", "hello")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("uncommitted edits are not included", result.stdout)
-        self.assertIn("work.py.burn.html", result.stdout)
+        self.assertIn("work.py.cost.html", result.stdout)
         data = self.map_data("work.py")
         commits = self.shell("git", "log", "--reverse", "--format=%h", "--abbrev=7").stdout.split()
         self.assertEqual([version["label"] for version in data["versions"]], commits)
@@ -582,7 +582,7 @@ class CommitsTest(RepoTest):
         result = self.commits("1", "work.py")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("--yes", result.stderr)
-        self.assertFalse(os.path.exists(os.path.join(self.folder.name, ".git", "burn")))
+        self.assertFalse(os.path.exists(os.path.join(self.folder.name, ".git", "cost-blame")))
 
     def test_refuses_code_from_the_current_checkout(self):
         # What `pip install -e` does: imports always find today's files.
@@ -620,7 +620,7 @@ class CommitsTest(RepoTest):
         self.assertEqual(len(data["versions"]), 2)
         costs = [row["cpu"] for row in data["rows"] if "range" in row["code"]]
         self.assertGreater(costs[0][0], costs[1][1])
-        with open(os.path.join(self.folder.name, ".git", "burn", "history.json")) as source:
+        with open(os.path.join(self.folder.name, ".git", "cost-blame", "history.json")) as source:
             for entry in json.load(source):
                 self.assertNotIn("bench.py", entry["files"])
         self.assert_cleaned_up(before)
@@ -762,7 +762,7 @@ class OtherLanguagesTest(RepoTest):
     @needs("node")
     def test_node_bills_reading_files(self):
         self.write("read.js", (
-            "const fs = require('fs'), path = require('os').tmpdir() + '/git-burn-test-' + process.pid;\n"
+            "const fs = require('fs'), path = require('os').tmpdir() + '/cost-blame-test-' + process.pid;\n"
             "fs.writeFileSync(path, Buffer.alloc(2e7));\n"
             "for (let i = 0; i < 100; i++) fs.readFileSync(path);\n"
             "fs.unlinkSync(path);\n"))
@@ -836,7 +836,7 @@ class OtherLanguagesTest(RepoTest):
         result = self.burn("--commits", "2", "--yes", "go", "run", ".")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.shell("git", "status", "--porcelain").stdout,
-                         "?? main.go.burn.html\n")
+                         "?? main.go.cost.html\n")
         slowest = max(self.map_data("main.go")["rows"], key=lambda row: row["cpu"][0] or 0)
         self.assertIn("sort.Ints(list)", slowest["code"])
 
@@ -1149,7 +1149,7 @@ class ScriptsAndAgentsTest(RepoTest):
         checker = os.path.join(os.path.dirname(TOOL), "tools", "check_pull_request.py")
         result = subprocess.run(
             [sys.executable, checker], cwd=self.folder.name, capture_output=True, text=True,
-            env={**os.environ, "GITHUB_STEP_SUMMARY": summary, "GIT_BURN_RUN": "python shop.py",
+            env={**os.environ, "GITHUB_STEP_SUMMARY": summary, "COST_BLAME_RUN": "python shop.py",
                  **settings})
         with open(summary, encoding="utf-8") as source:
             return result, source.read()
@@ -1161,10 +1161,10 @@ class ScriptsAndAgentsTest(RepoTest):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertRegex(result.stdout, r"::warning file=shop.py,line=\d+,title=")
         self.assertIn("More expensive to run", summary)
-        result, _ = self.check_pull_request(GIT_BURN_FAIL="true")
+        result, _ = self.check_pull_request(COST_BLAME_FAIL="true")
         self.assertEqual(result.returncode, 1)
         self.write("shop.py", FAST_SHOP)
-        result, summary = self.check_pull_request(GIT_BURN_FAIL="true")
+        result, summary = self.check_pull_request(COST_BLAME_FAIL="true")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Cheaper to run", summary)
 
@@ -1198,10 +1198,10 @@ class ScriptsAndAgentsTest(RepoTest):
         self.assertNotIn("Codex", result.stdout)
         self.assertEqual(result.returncode, 1)
         with open(log) as source:
-            self.assertIn("claude plugin install git-burn@git-burn", source.read())
+            self.assertIn("claude plugin install cost-blame@cost-blame", source.read())
         with open(settings_path) as source:
             settings = json.load(source)
-        self.assertEqual((settings["kept"], sorted(settings["mcpServers"])), (1, ["git-burn", "other"]))
+        self.assertEqual((settings["kept"], sorted(settings["mcpServers"])), (1, ["cost-blame", "other"]))
         self.assertEqual(os.stat(settings_path).st_mode & 0o777, 0o600)
         with open(settings_path, "w") as output:
             output.write("{ not JSON")
@@ -1228,10 +1228,10 @@ class MachineChoiceTest(RepoTest):
     """The machine is asked for once, and then used for every dollar figure."""
 
     def chosen(self):
-        return self.shell("git", "config", "--get", "burn.machine").stdout.strip()
+        return self.shell("git", "config", "--get", "cost-blame.machine").stdout.strip()
 
     def answer_at_a_terminal(self, answers, *arguments):
-        """Runs git burn as somebody at a keyboard would, and returns what it showed."""
+        """Runs cost-blame as somebody at a keyboard would, and returns what it showed."""
         import pty
         main, other = pty.openpty()
         process = subprocess.Popen([sys.executable, TOOL, *arguments], cwd=self.folder.name,
@@ -1258,7 +1258,7 @@ class MachineChoiceTest(RepoTest):
         shown = self.answer_at_a_terminal("m7i.lage\nm7i.large\n", "shop.py")
         self.assertIn("Which machine does your code run on?", shown)
         self.assertIn("Did you mean m7i.large", shown)
-        self.assertRegex(shown, r"git burn: \$[\d.,]+, from")
+        self.assertRegex(shown, r"cost-blame: \$[\d.,]+, from")
         self.assertEqual(self.chosen(), "m7i.large")
         self.assertNotIn("Which machine", self.answer_at_a_terminal("", "shop.py"))
         self.assertIn("m7i.large", self.burn("shop.py").stderr)
@@ -1391,9 +1391,9 @@ class McpTest(RepoTest):
         self.write("app.py", "for n in range(900_000): n * n\n")
         root = os.path.dirname(TOOL)
         with open(os.path.join(root, ".claude-plugin", "plugin.json")) as source:
-            claude = json.load(source)["mcpServers"]["git-burn"]
+            claude = json.load(source)["mcpServers"]["cost-blame"]
         with open(os.path.join(root, ".codex-plugin", "mcp.json")) as source:
-            codex = json.load(source)["mcpServers"]["git-burn"]
+            codex = json.load(source)["mcpServers"]["cost-blame"]
         call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": {"name": "measure", "arguments": {"command": ["app.py"]}}}
 

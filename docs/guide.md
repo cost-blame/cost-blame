@@ -1,4 +1,4 @@
-# Guide to git burn
+# Guide to cost-blame
 
 The [README](../README.md) shows how to start. Everything else is here.
 
@@ -15,31 +15,31 @@ The [README](../README.md) shows how to start. Everything else is here.
 ## Options
 
 ```sh
-git burn --mem app.py                             # memory at the peak (Python)
-git burn --machine m7i.large app.py               # dollars; also works with --commits
-git burn --commits --file shop/orders.py app.py   # follow one file: only commits that changed it
+git cost-blame --mem app.py                             # memory at the peak (Python)
+git cost-blame --machine m7i.large app.py               # dollars; also works with --commits
+git cost-blame --commits --file shop/orders.py app.py   # follow one file: only commits that changed it
 ```
 
-One setting saves typing: `git config --global burn.commits 10`.
+One setting saves typing: `git config --global cost-blame.commits 10`.
 
 Options go before your program. Anything after it is passed on. No good program to run? Write a
 small benchmark. While it is not in git yet, `--commits` runs today's copy of it on every commit.
 
 ## What does a line cost in dollars?
 
-The first time you run it, and in `git burn setup` and the installer, git burn asks which machine your
+The first time you run it, and in `git cost-blame setup` and the installer, cost-blame asks which machine your
 code runs on. Your answer is used everywhere: in the terminal, the heatmap, `compare`, JSON and the
-tools agents use. It is saved for all your projects, as `burn.machine` in your git settings.
+tools agents use. It is saved for all your projects, as `cost-blame.machine` in your git settings.
 
 ```sh
-git burn machine              # see it, and choose again
-git burn machine m7i.large    # choose without being asked; `none` shows CPU time only
-git config burn.machine aws-lambda   # something else for one project
+git cost-blame machine              # see it, and choose again
+git cost-blame machine m7i.large    # choose without being asked; `none` shows CPU time only
+git config cost-blame.machine aws-lambda   # something else for one project
 ```
 
 A pull request check has no such settings, so give the Action `machine: m7i.large`.
 
-git burn recognizes the computer it runs on, and you can pick another in the dropdown or with
+cost-blame recognizes the computer it runs on, and you can pick another in the dropdown or with
 `--machine`. It knows about 1,300, with official prices:
 
 | | Price used |
@@ -50,10 +50,10 @@ git burn recognizes the computer it runs on, and you can pick another in the dro
 | **PCs** | Electricity, from the chip's base power according to Intel or AMD |
 
 ```sh
-git burn --machine m7i.large app.py           # on AWS
-git burn --dollars app.py                     # on this computer
-git burn machines                             # everything it has a price for
-git burn machine aws-lambda                   # always use this one
+git cost-blame --machine m7i.large app.py           # on AWS
+git cost-blame --dollars app.py                     # on this computer
+git cost-blame machines                             # everything it has a price for
+git cost-blame machine aws-lambda                   # always use this one
 ```
 
 The sum is simple: **CPU time × price of one CPU × number of runs** (a million; the web page lets
@@ -61,7 +61,7 @@ you change it). It is an estimate. It treats every machine as if it were as fast
 measured, and leaves out memory, traffic and idle time. Have a discount? On the web page, type in
 your own price, or your monthly bill to split that over the lines.
 
-Prices are stored in git burn, with the date they were read, so it does not go online for them.
+Prices are stored in cost-blame, with the date they were read, so it does not go online for them.
 
 ## Is it safe?
 
@@ -72,10 +72,10 @@ the command and ask first.
 - Each commit runs in a temporary copy that is removed afterwards. Your files, branch and
   uncommitted work are not touched.
 - Nothing leaves your computer. No account, no telemetry. It goes online once: the first `--mem` run
-  downloads memray (2 to 12 MB) from PyPI into `~/.local/share/git-burn`, and checks that it is the exact
-  file git burn was tested with. On an Azure or Google Cloud machine it asks
+  downloads memray (2 to 12 MB) from PyPI into `~/.local/share/cost-blame`, and checks that it is the exact
+  file cost-blame was tested with. On an Azure or Google Cloud machine it asks
   that machine for its own size, at an address that only exists inside it.
-- Measurements live in `.git/burn`, so they cannot be committed by accident.
+- Measurements live in `.git/cost-blame`, so they cannot be committed by accident.
 
 Only use `--commits` on repos you trust: it runs their old code, just like `git bisect run`.
 
@@ -83,7 +83,7 @@ Only use `--commits` on repos you trust: it runs their old code, just like `git 
 
 Many profilers blame the wrong line. Python, for example, often reports the end of a loop instead
 of the slow line inside it, and Node's standard profile can give a library's line number as yours.
-git burn works around both.
+cost-blame works around both.
 
 To check, programs time their own lines, and we compare. The worst miss of any line, in five runs:
 
@@ -98,7 +98,7 @@ So a line that really takes 30% of the time shows as 28% to 32% in most of them.
 samples on macOS. Tight Python loops of very cheap lines are harder: there we have seen misses of
 7 points on Python 3.13 and 17 on 3.9. Run it yourself: `python3 accuracy/check.py`.
 
-For memory, git burn shows what a line still held at the peak, not everything it ever asked for.
+For memory, cost-blame shows what a line still held at the peak, not everything it ever asked for.
 
 Time that cannot be tied to a line is never spread over the others. It is shown as "Elsewhere".
 
@@ -113,7 +113,7 @@ one before it up to four more times each. For small differences, use `compare`.
 |---|---|
 | **Python** | Checks which line is running 200 times a second, then times the lines around it for a moment to see which one is slow |
 | **TypeScript, JavaScript** | Reads the detailed log of V8, the engine inside Node, including functions it merged together |
-| **Python memory** | Uses [memray](https://github.com/bloomberg/memray), which git burn sets up by itself the first time. Before Python 3.11, or offline, a slower tracer that comes with Python |
+| **Python memory** | Uses [memray](https://github.com/bloomberg/memray), which cost-blame sets up by itself the first time. Before Python 3.11, or offline, a slower tracer that comes with Python |
 | **Go** | Uses Go's own profiler, which it switches on without changing your files |
 | **Rust** | Builds with `--release`, then samples every thread that used the CPU, 1000 times a second |
 
@@ -141,7 +141,7 @@ The reason is printed next to it. The usual ones:
   program ends with `log.Fatal`, a panic or Ctrl-C, or makes a CPU profile itself.
 - Rust programs linked statically cannot be measured. Very short threads are partly "Elsewhere".
   On Linux, a read with a timeout can now and then fail with "Interrupted" while it is measured.
-  `git burn` keeps its build in `.git/burn/cargo-target`, which you can delete at any time.
+  `git cost-blame` keeps its build in `.git/cost-blame/cargo-target`, which you can delete at any time.
 - In Node, a function too large for V8 to optimize can be billed to the line that calls it.
 - A single slow Python operation that runs only once, such as adding two huge lists, can be billed
   to a line just after it.
@@ -154,8 +154,8 @@ The reason is printed next to it. The usual ones:
 What your program prints goes to standard error.
 
 ```sh
-git burn --json app.py | jq '.lines[0]'
-git burn compare --json --yes app.py | jq .verdict
+git cost-blame --json app.py | jq '.lines[0]'
+git cost-blame compare --json --yes app.py | jq .verdict
 ```
 
 - **Measuring** gives `unit` (`seconds` or `bytes`), `total`, `elsewhere`, and `lines`, costliest first,
@@ -165,30 +165,30 @@ git burn compare --json --yes app.py | jq .verdict
   80% less), `same_output` (`null` if it differs from run to run), `before` and `now`.
 - **`--commits`** gives `commits`, `biggest_rise` (`null` if there is none) and `page`, the heatmap.
 
-The exit code is 0 if it worked, also when the verdict is `more expensive`. `git burn app.py` ends with your
+The exit code is 0 if it worked, also when the verdict is `more expensive`. `git cost-blame app.py` ends with your
 program's own exit code. `compare` and `--commits` ask before they run anything. Where nobody can answer, they
 stop and tell you to add `--yes`. Colors follow `NO_COLOR`.
 
-`git burn mcp` is the MCP server that `git burn setup` connects. It talks over standard input and output.
+`git cost-blame mcp` is the MCP server that `git cost-blame setup` connects. It talks over standard input and output.
 
 ## Update or remove it
 
 Run the install command again to update. The apps update their plugins themselves, or with their own plugin
-command. To remove git burn:
+command. To remove cost-blame:
 
 ```sh
-rm -r ~/.local/bin/git-burn ~/.local/share/git-burn
+rm -r ~/.local/bin/git-cost-blame ~/.local/share/cost-blame
 ```
 
 The second folder is only there if you measured memory. Remove plugins in the app, or with the command for it:
 
 ```sh
-claude plugin uninstall git-burn@git-burn
-codex plugin remove git-burn@git-burn
-copilot plugin uninstall git-burn@git-burn
-gemini extensions uninstall git-burn
+claude plugin uninstall cost-blame@cost-blame
+codex plugin remove cost-blame@cost-blame
+copilot plugin uninstall cost-blame@cost-blame
+gemini extensions uninstall cost-blame
 ```
 
-In VS Code, run **MCP: List Servers**, pick git-burn and remove it. In Cursor, delete `git-burn` from
+In VS Code, run **MCP: List Servers**, pick cost-blame and remove it. In Cursor, delete `cost-blame` from
 `~/.cursor/mcp.json`. Your chosen machine is in git's settings
-(`git config --global --unset burn.machine`), and measurements are in `.git/burn` in each repo.
+(`git config --global --unset cost-blame.machine`), and measurements are in `.git/cost-blame` in each repo.

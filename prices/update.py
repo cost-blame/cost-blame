@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Rebuilds the price table inside git-burn from the official price pages.
+"""Rebuilds the price table inside git-cost-blame from the official price pages.
 
   python3 prices/update.py          read every source and rewrite the table
   python3 prices/update.py --check  read every source and only say what would change
 
-git burn itself never goes online for prices. Run this before a release. It takes about a minute,
+cost-blame itself never goes online for prices. Run this before a release. It takes about a minute,
 because Google's price page is 35 MB. Nothing is written if a source cannot be read.
 """
 import concurrent.futures
@@ -18,7 +18,7 @@ import sys
 import urllib.parse
 import urllib.request
 
-TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "git-burn")
+TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "git-cost-blame")
 BEGIN = "# --- Prices, written by prices/update.py ---\n"
 END = "# --- End of prices ---\n"
 MOST_CPUS = 64

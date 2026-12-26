@@ -1,6 +1,6 @@
 HANDOFF.md
 __pycache__/
-*.burn.html
+*.cost.html
 .DS_Store
 node_modules/
 target/

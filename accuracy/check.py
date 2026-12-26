@@ -1,9 +1,9 @@
-"""Checks git burn against programs that time their own lines.
+"""Checks cost-blame against programs that time their own lines.
 
     python3 accuracy/check.py [python] [javascript] [go] [rust]
 
 "Worst miss" is the largest difference, in percentage points, between a line's real share of the
-time and the share git burn shows. Run it on a quiet computer.
+time and the share cost-blame shows. Run it on a quiet computer.
 """
 import json
 import os
@@ -13,7 +13,7 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TOOL = os.path.join(os.path.dirname(HERE), "git-burn")
+TOOL = os.path.join(os.path.dirname(HERE), "git-cost-blame")
 RUNS = 5
 PROGRAMS = {
     "python": (["bench.py"], ["bench.py"]),
@@ -40,7 +40,7 @@ def check(language):
                            capture_output=True, env={**os.environ, "TRUTH": truth_path})
             with open(truth_path) as source:
                 truth = json.load(source)
-            with open(os.path.join(folder, ".git", "burn", "cpu.json")) as source:
+            with open(os.path.join(folder, ".git", "cost-blame", "cpu.json")) as source:
                 lines = json.load(source)["files"][files[0]]["lines"]
             shown = {line: lines.get(line, 0) * 1000 for line in truth}
             misses = {}

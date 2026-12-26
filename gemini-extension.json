@@ -1,11 +1,11 @@
 {
-  "name": "git-burn",
+  "name": "cost-blame",
   "version": "0.1.0",
   "description": "Finds the lines of code that cost the most to run, and proves whether an edit made them cheaper",
   "mcpServers": {
-    "git-burn": {
+    "cost-blame": {
       "command": "python3",
-      "args": ["${extensionPath}/git-burn", "mcp"]
+      "args": ["${extensionPath}/git-cost-blame", "mcp"]
     }
   }
 }

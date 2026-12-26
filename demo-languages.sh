@@ -39,7 +39,7 @@ TS
     -e 's/seen.length/seen.size/' carts.ts
   rm carts.ts.bak
   save Ana "Use a set"
-  git burn --commits 3 --yes carts.ts
+  git cost-blame --commits 3 --yes carts.ts
 }
 
 go_demo() {
@@ -85,7 +85,7 @@ GO
   save Ben "Simplify"
   git show HEAD~1:report.go > report.go
   save Chloe "Bring the builder back"
-  git burn --commits 3 --yes go run .
+  git cost-blame --commits 3 --yes go run .
 }
 
 rust() {
@@ -123,7 +123,7 @@ RS
   sed -i.bak 's/order.notes.clone()/\&order.notes/' src/main.rs
   rm src/main.rs.bak
   save Ana "Borrow, do not clone"
-  git burn --commits 2 --yes cargo run
+  git cost-blame --commits 2 --yes cargo run
 }
 
 for language in "$@"; do

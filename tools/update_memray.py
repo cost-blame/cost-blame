@@ -1,9 +1,9 @@
-"""Writes the list of memray files into git-burn.
+"""Writes the list of memray files into git-cost-blame.
 
     python3 tools/update_memray.py 1.21.0 4.16.0      (versions of memray and typing_extensions)
 
-git burn downloads one of these the first time it measures memory. PyPI names the folder of a file
-after its BLAKE2b hash, so the address is also the fingerprint that git burn checks.
+cost-blame downloads one of these the first time it measures memory. PyPI names the folder of a file
+after its BLAKE2b hash, so the address is also the fingerprint that cost-blame checks.
 """
 import json
 import os
@@ -11,7 +11,7 @@ import re
 import sys
 import urllib.request
 
-TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "git-burn")
+TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "git-cost-blame")
 BEGIN = "# --- memray, written by tools/update_memray.py ---\n"
 END = "# --- End of memray ---\n"
 WANTED = re.compile(r"cp3\d+-cp(3\d+)t?-(macosx_\d+_\d+_(arm64|x86_64)|manylinux2014_x86_64\..*"

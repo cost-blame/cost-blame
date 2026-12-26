@@ -1,6 +1,6 @@
-name: git burn
+name: cost-blame
 description: Shows on a pull request whether it makes your program more expensive to run, and on which line
-author: hemenduroy
+author: cost-blame
 branding: { icon: activity, color: orange }
 inputs:
   run:
@@ -17,7 +17,7 @@ runs:
   steps:
     - shell: bash
       env:
-        GIT_BURN_RUN: ${{ inputs.run }}
-        GIT_BURN_MACHINE: ${{ inputs.machine }}
-        GIT_BURN_FAIL: ${{ inputs.fail }}
+        COST_BLAME_RUN: ${{ inputs.run }}
+        COST_BLAME_MACHINE: ${{ inputs.machine }}
+        COST_BLAME_FAIL: ${{ inputs.fail }}
       run: python3 "$GITHUB_ACTION_PATH/tools/check_pull_request.py"

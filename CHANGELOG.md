@@ -3,19 +3,19 @@
 ## 0.1.0 (not released yet)
 
 - Cost per line for Python, JavaScript, TypeScript, Go and Rust.
-- `git burn app.py`: the most expensive lines, with their commit and author.
-- `git burn --commits 5`: measures past commits (3 if you give no number) and draws a heatmap of lines and commits.
+- `git cost-blame app.py`: the most expensive lines, with their commit and author.
+- `git cost-blame --commits 5`: measures past commits (3 if you give no number) and draws a heatmap of lines and commits.
 - It runs a commit again before naming it as the biggest rise.
 - The heatmap shows in the terminal, and as a web page.
-- `git burn compare`: says whether an edit really made the program cheaper.
+- `git cost-blame compare`: says whether an edit really made the program cheaper.
 - Plugins for Claude, Codex and GitHub Copilot, and a Gemini extension, with a skill that measures first and proves the result.
 - It asks once which machine your code runs on, and uses it for every dollar figure.
-- `git burn setup`: adds it to Claude, Codex, GitHub Copilot, Gemini, VS Code and Cursor.
+- `git cost-blame setup`: adds it to Claude, Codex, GitHub Copilot, Gemini, VS Code and Cursor.
 - A GitHub Action that says on a pull request whether the program got more expensive, and on which line.
 - `--json`: the result for scripts.
-- `git burn mcp`: lets coding agents measure, compare and search the history.
+- `git cost-blame mcp`: lets coding agents measure, compare and search the history.
 - Replay: plays the heatmap from commit to commit.
-- Memory per line, measured by memray, which git burn sets up by itself.
+- Memory per line, measured by memray, which cost-blame sets up by itself.
 - CPU, memory (Python) and dollar views, each with its own colors.
 - Dollars on about 1,300 machines from official prices: AWS, Azure, Google Cloud, serverless, Macs and
-  PCs. The computer it runs on is recognized; `--machine`, a dropdown or `burn.machine` picks another.
+  PCs. The computer it runs on is recognized; `--machine`, a dropdown or `cost-blame.machine` picks another.

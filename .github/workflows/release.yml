@@ -21,7 +21,7 @@ jobs:
         with:
           persist-credentials: false
       - name: The tag is the version in the code
-        run: test "$(python3 git-burn --version)" = "git burn ${GITHUB_REF_NAME#v}"
+        run: test "$(python3 git-cost-blame --version)" = "cost-blame ${GITHUB_REF_NAME#v}"
       - name: The package page shows the README away from GitHub, so give its links a full address
         run: |
           raw="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_REF_NAME"
@@ -51,7 +51,7 @@ jobs:
       - name: Sign where the file came from, so anyone can check it
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: git-burn
+          subject-path: git-cost-blame
       - name: Make the release, with this version's part of the changelog
         env:
           GH_TOKEN: ${{ github.token }}
@@ -59,8 +59,8 @@ jobs:
           awk -v version="${GITHUB_REF_NAME#v}" '
             /^## / { shown = ($2 == version); next } shown' CHANGELOG.md > notes.md
           test -s notes.md
-          gh release create "$GITHUB_REF_NAME" git-burn --verify-tag \
-            --title "git burn ${GITHUB_REF_NAME#v}" --notes-file notes.md
+          gh release create "$GITHUB_REF_NAME" git-cost-blame --verify-tag \
+            --title "cost-blame ${GITHUB_REF_NAME#v}" --notes-file notes.md
 
   pypi:
     needs: github
@@ -104,7 +104,7 @@ jobs:
       - name: Wait until PyPI shows the new version
         run: |
           for attempt in $(seq 40); do
-            curl -fsS -o /dev/null "https://pypi.org/pypi/git-burn/${GITHUB_REF_NAME#v}/json" && exit 0
+            curl -fsS -o /dev/null "https://pypi.org/pypi/cost-blame/${GITHUB_REF_NAME#v}/json" && exit 0
             sleep 15
           done
           exit 1

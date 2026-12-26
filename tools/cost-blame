@@ -1,0 +1,3 @@
+#!/bin/sh
+# So that `uvx cost-blame` and `pipx run cost-blame` find the program under the package name.
+exec "$(dirname "$0")/git-cost-blame" "$@"

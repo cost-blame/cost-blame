@@ -17,5 +17,5 @@ body:
   - type: input
     attributes:
       label: Versions
-      placeholder: git burn 0.1.0, Python 3.13, Node 24, macOS 26
+      placeholder: cost-blame 0.1.0, Python 3.13, Node 24, macOS 26
     validations: { required: true }

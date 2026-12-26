@@ -1,14 +1,14 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.hemenduroy/git-burn",
-  "title": "git burn",
+  "name": "io.github.cost-blame/cost-blame",
+  "title": "cost-blame",
   "description": "Finds the lines of code that cost the most to run, and proves whether an edit helped",
   "version": "0.1.0",
-  "repository": { "url": "https://github.com/hemenduroy/git-burn", "source": "github" },
+  "repository": { "url": "https://github.com/cost-blame/cost-blame", "source": "github" },
   "packages": [
     {
       "registryType": "pypi",
-      "identifier": "git-burn",
+      "identifier": "cost-blame",
       "version": "0.1.0",
       "runtimeHint": "uvx",
       "transport": { "type": "stdio" },

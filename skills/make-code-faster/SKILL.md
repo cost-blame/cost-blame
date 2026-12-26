@@ -6,14 +6,14 @@ description: Make a program use less CPU time or memory by measuring each line f
 # Make code faster and cheaper to run
 
 If a result says that no machine was chosen, ask the user which machine their code runs on, and save
-their answer with `set_machine` (or `git burn machine NAME`). Never choose it for them.
+their answer with `set_machine` (or `git cost-blame machine NAME`). Never choose it for them.
 
-Use the git-burn tools. Do not guess which line is slow, and do not say that something got faster
+Use the cost-blame tools. Do not guess which line is slow, and do not say that something got faster
 without `compare`.
 
-No git-burn tools here? Use the terminal: `git burn PROGRAM` measures, `git burn compare --yes PROGRAM`
-compares, and `git burn --commits 5 --yes PROGRAM` searches the history. If that is missing too, ask the
-user to install it from https://github.com/hemenduroy/git-burn.
+No cost-blame tools here? Use the terminal: `git cost-blame PROGRAM` measures, `git cost-blame compare --yes PROGRAM`
+compares, and `git cost-blame --commits 5 --yes PROGRAM` searches the history. If that is missing too, ask the
+user to install it from https://github.com/cost-blame/cost-blame.
 
 1. Find a command that does realistic work for about a second or more, such as
    `["python", "report.py"]`, `["go", "test", "-bench=.", "-benchtime=1000x", "."]` or
