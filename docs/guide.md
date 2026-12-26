@@ -98,10 +98,7 @@ So a line that really takes 30% of the time shows as 28% to 32% in most of them.
 samples on macOS. Tight Python loops of very cheap lines are harder: there we have seen misses of
 7 points on Python 3.13 and 17 on 3.9. Run it yourself: `python3 accuracy/check.py`.
 
-We also tried [Scalene](https://github.com/plasma-umass/scalene) 2.4, a good open-source profiler, on
-our Python test programs. Its worst line was off by 9 to 29 points, and git burn's by 2 to 8, in less
-time. These are our own programs, so see for yourself on yours. For memory, Scalene adds up all that a line
-ever asked for, while git burn shows what was still held at the peak.
+For memory, git burn shows what a line still held at the peak, not everything it ever asked for.
 
 Time that cannot be tied to a line is never spread over the others. It is shown as "Elsewhere".
 
@@ -110,13 +107,7 @@ is measured once, so small differences in the heatmap are noise, and a busy comp
 other programs first. Before `--commits` names one as the biggest rise, it runs that commit and the
 one before it up to four more times each. For small differences, use `compare`.
 
-We also ran it on real projects: [Black](https://github.com/psf/black) (10 commits),
-[ripgrep](https://github.com/BurntSushi/ripgrep) (4), [got](https://github.com/sindresorhus/got) and
-[fzf](https://github.com/junegunn/fzf) (5 each). Every commit could be measured.
-
 ## How it works
-
-No AI and no guessing: it uses real timers.
 
 | | |
 |---|---|

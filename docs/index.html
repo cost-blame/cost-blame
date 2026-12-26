@@ -99,12 +99,12 @@ footer{display:flex;flex-wrap:wrap;gap:8px 28px;padding-block:28px 48px;font-siz
 <section class="hero">
  <div class="stack">
   <h1>git blame, but for what each line costs to run</h1>
-  <p class="lead">Find the line that makes your program slow, and the commit that added it. Then let your coding agent fix it, and prove it.</p>
+  <p class="lead">Find the slow line and the commit that added it.</p>
   <div class="actions">
    <button class="pill main agent"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="9" height="9" rx="2"/><path d="M3 10.5H2.5a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1h7a1 1 0 0 1 1 1V3"/></svg><span>Add to your agent</span></button>
    <button class="pill terminal"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="9" height="9" rx="2"/><path d="M3 10.5H2.5a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1h7a1 1 0 0 1 1 1V3"/></svg><span>Copy install command</span></button>
   </div>
-  <details><summary>What your agent gets</summary><pre id="prompt">Set up git burn, which measures what each line of code costs to run (https://github.com/hemenduroy/git-burn):
+  <details><summary>Show the prompt</summary><pre id="prompt">Set up git burn, which measures what each line of code costs to run (https://github.com/hemenduroy/git-burn):
 
 curl -fsSL https://raw.githubusercontent.com/hemenduroy/git-burn/main/install.sh | sh
 ~/.local/bin/git-burn setup --yes
@@ -112,7 +112,7 @@ curl -fsSL https://raw.githubusercontent.com/hemenduroy/git-burn/main/install.sh
 Ask me which machine my code runs on, and save my answer with: ~/.local/bin/git-burn machine NAME
 
 Then use ~/.local/bin/git-burn to find the most expensive line in this project. Pick a command that is safe to run a few times, and tell me which one. Show me what you find and how you would fix it, before you change anything. How to use it: https://hemenduroy.github.io/git-burn/for-agents.md</pre></details>
-  <small>Python, TypeScript, JavaScript, Go and Rust. macOS and Linux. Free and open source.</small>
+  <small>Python · TypeScript · JavaScript · Go · Rust<br>macOS and Linux · MIT</small>
  </div>
  <div class="screen" role="group" aria-label="Heatmap of shop.py. Pick a commit.">
   <div id="commits"></div><div id="rows"></div>
@@ -121,19 +121,19 @@ Then use ~/.local/bin/git-burn to find the most expensive line in this project. 
 </section>
 
 <section id="show">
- <h2>Agents say it is faster now. Yours can prove it.</h2>
+ <h2>Prove it got faster</h2>
  <div class="chips" role="tablist" aria-label="What it does"></div>
- <div class="view" data-name="Prove the fix"><div><p>It measures first, fixes the costliest line, and then runs the old and new code in turns.</p><p>If the difference could be noise, it says so. If the output changed, it warns.</p></div>
+ <div class="view" data-name="Prove the fix"><div><p>Measure, fix, compare.</p></div>
   <div class="screen" id="session">
   <p class="you">report.py is expensive to run. Make it cheaper without changing what it prints.</p>
   <div><span class="tool">git-burn: measure</span><pre>366 ms of CPU time. The most expensive lines:
 <mark>297 ms  81%</mark>  report.py:17  return sum(1 for ms in times if ms &lt; row["ms"]) / len(times)</pre></div>
   <p>Line 17 takes 81% of the CPU time because it rescans a page's times for every row, so I'm replacing that with a binary search over sorted times.</p>
-  <div><span class="tool">git-burn: compare</span><pre><mark class="good">CHEAPER: 83% less</mark>, 354 ms -&gt; 59 ms of CPU time. True in every one of the runs.
+  <div><span class="tool">git-burn: compare</span><pre><mark class="good">CHEAPER: 83% less</mark>, 354 ms -&gt; 59 ms of CPU time. True in every run.
 Both print exactly the same.</pre></div>
-  <small>A real Claude Code session with the plugin, shortened.</small>
+  <small>Claude Code session, shortened</small>
  </div></div>
- <div class="view" data-name="Find the line"><div><p>Every line with its cost, its commit and its author. Time spent in a library counts toward your line that called it.</p></div>
+ <div class="view" data-name="Find the line"><div><p>Cost, commit and author for every line.</p></div>
   <div class="screen"><span class="tool">$ git burn shop.py</span><pre>git burn: 383 ms of CPU time
 <mark>289 ms  76%</mark>  469dac4 Chloe  shop.py:20
   body = json.dumps(order, indent=2)
@@ -141,25 +141,25 @@ Both print exactly the same.</pre></div>
   signatures.append(hashlib.sha256(body.encode()).hexdigest())
  20 ms   5%   56bfb46 Ana    shop.py:6
   return [{"id": n, "user": n % 4000, "total": n % 97} for n in range(150000)]</pre></div></div>
- <div class="view" data-name="Find the commit"><div><p>It runs your program at each of the last commits, and draws the heatmap in your terminal and as a web page.</p><p>Your own files are not touched.</p></div>
+ <div class="view" data-name="Find the commit"><div><p>Cost per line across your last commits.</p></div>
   <img src="terminal.png" loading="lazy" alt="git burn --commits in a terminal: lines go down, commits go across, and it names the commit with the biggest rise"></div>
- <div class="view" data-name="Check pull requests"><div><p>A GitHub Action that compares every pull request with the code before it, and marks the line that got more expensive.</p><p><a href="https://github.com/hemenduroy/git-burn#check-every-pull-request">Add it to your repo</a></p></div>
+ <div class="view" data-name="Check pull requests"><div><p>Flags the line a pull request made more expensive.</p><p><a href="https://github.com/hemenduroy/git-burn#check-every-pull-request">Add it to your repo</a></p></div>
   <div class="screen"><h3>🔴 More expensive to run</h3><p><b>28 ms → 652 ms</b> of CPU time, the middle of 5 runs each.</p>
   <table><tr><th>Now</th><th>Share</th><th>Line</th><th>Code</th></tr><tr><td>622 ms</td><td>95%</td><td><code>shop.py:12</code></td><td><code>if order["total"] &gt; 60 and order["user"] not in vips:</code></td></tr><tr><td>20 ms</td><td>3%</td><td><code>shop.py:6</code></td><td><code>return [{"id": n, "user": n % 4000, "total": n % 97} for n in range(150000)]</code></td></tr></table></div></div>
- <div class="view" data-name="See the dollars"><div><p>Official prices for about 1,300 machines: AWS, Azure, Google Cloud, serverless, Macs and PCs.</p><p>An estimate from CPU time. <a href="heatmap.html">Open a live heatmap</a></p></div>
+ <div class="view" data-name="See the dollars"><div><p>Estimates for 1,300 cloud machines, Macs and PCs.</p><p><a href="heatmap.html">Open a live heatmap</a></p></div>
   <a href="heatmap.html"><img src="focus-mode.png" loading="lazy" alt="Heatmap with only the big lines, in dollars on an AWS m7i.large"></a></div>
 </section>
 
 <section id="install">
- <h2>One command, wherever you work</h2>
+ <h2>Install</h2>
  <div class="chips" role="tablist" aria-label="Where to install it"></div>
- <div class="panel" data-name="Everything"><div class="copy"><code>curl -fsSL https://raw.githubusercontent.com/hemenduroy/git-burn/main/install.sh | sh</code><button>Copy</button></div><div class="copy"><code>~/.local/bin/git-burn setup</code><button>Copy</button></div><p class="soft">The second line finds the coding agents on your computer, asks, and adds git burn to them.</p></div>
- <div class="panel" data-name="Claude"><div class="copy"><code>claude plugin install git-burn --marketplace hemenduroy/git-burn</code><button>Copy</button></div><p class="soft">For Claude Code and the desktop app. Nothing else to install.</p></div>
- <div class="panel" data-name="Codex"><div class="copy"><code>codex plugin marketplace add hemenduroy/git-burn &amp;&amp; codex plugin add git-burn@git-burn</code><button>Copy</button></div><p class="soft">For the terminal and OpenAI's desktop app. Nothing else to install.</p></div>
+ <div class="panel" data-name="Everything"><div class="copy"><code>curl -fsSL https://raw.githubusercontent.com/hemenduroy/git-burn/main/install.sh | sh</code><button>Copy</button></div><div class="copy"><code>~/.local/bin/git-burn setup</code><button>Copy</button></div></div>
+ <div class="panel" data-name="Claude"><div class="copy"><code>claude plugin install git-burn --marketplace hemenduroy/git-burn</code><button>Copy</button></div></div>
+ <div class="panel" data-name="Codex"><div class="copy"><code>codex plugin marketplace add hemenduroy/git-burn &amp;&amp; codex plugin add git-burn@git-burn</code><button>Copy</button></div></div>
  <div class="panel" data-name="Copilot"><div class="copy"><code>copilot plugin marketplace add hemenduroy/git-burn &amp;&amp; copilot plugin install git-burn@git-burn</code><button>Copy</button></div></div>
  <div class="panel" data-name="Gemini"><div class="copy"><code>gemini extensions install https://github.com/hemenduroy/git-burn</code><button>Copy</button></div></div>
  <div class="panel" data-name="Cursor, VS Code"><div class="copy"><code>curl -fsSL https://raw.githubusercontent.com/hemenduroy/git-burn/main/install.sh | sh</code><button>Copy</button></div><div class="copy"><code>~/.local/bin/git-burn setup</code><button>Copy</button></div></div>
- <div class="panel" data-name="Any MCP app"><div class="copy"><code>curl -fsSL https://raw.githubusercontent.com/hemenduroy/git-burn/main/install.sh | sh</code><button>Copy</button></div><div class="copy"><code>{ "mcpServers": { "git-burn": { "command": "git-burn", "args": ["mcp"] } } }</code><button>Copy</button></div><p class="soft">Paste the second line into the app's MCP settings.</p></div>
+ <div class="panel" data-name="Any MCP app"><div class="copy"><code>curl -fsSL https://raw.githubusercontent.com/hemenduroy/git-burn/main/install.sh | sh</code><button>Copy</button></div><div class="copy"><code>{ "mcpServers": { "git-burn": { "command": "git-burn", "args": ["mcp"] } } }</code><button>Copy</button></div><p class="soft">Add the second block to your app's MCP settings.</p></div>
 </section>
 
 <section class="end">
@@ -167,9 +167,9 @@ Both print exactly the same.</pre></div>
  <div class="actions"><button class="pill main agent"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="9" height="9" rx="2"/><path d="M3 10.5H2.5a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1h7a1 1 0 0 1 1 1V3"/></svg><span>Add to your agent</span></button><a class="pill" href="https://github.com/hemenduroy/git-burn/blob/main/docs/guide.md">Read the guide</a><a class="pill" href="https://github.com/hemenduroy/git-burn"><svg viewBox="0 0 16 16" aria-hidden="true" width="18" height="18"><path fill="currentColor" d="M8 .2a8 8 0 0 0-2.5 15.6c.4.1.5-.2.5-.4v-1.5c-2.2.5-2.7-1-2.7-1-.4-.9-.9-1.2-.9-1.2-.7-.5.1-.5.1-.5.8.1 1.2.8 1.2.8.7 1.2 1.9.9 2.3.7.1-.5.3-.9.5-1.1-1.8-.2-3.6-.9-3.6-4a3.1 3.1 0 0 1 .8-2.2c-.1-.2-.4-1 .1-2.100 0 0 .7-.2 2.2.8a7.5 7.5 0 0 1 4 0c1.5-1 2.2-.8 2.2-.8.4 1.1.2 1.9.1 2.100.5.6.8 1.3.8 2.2 0 3.1-1.9 3.7-3.6 3.9.3.200.5.700.5 1.5v2.2c0 .2.1.5.5.4A8 8 0 0 0 8 .2z"/></svg><span>Star on GitHub</span></a></div>
 </section>
 <section class="facts">
- <p><b style="color:var(--ink)">Measured, not guessed.</b> No AI in the numbers. <a href="https://github.com/hemenduroy/git-burn/blob/main/docs/guide.md#how-accurate-is-it">See how close it gets</a>.</p>
- <p><b style="color:var(--ink)">Your code stays with you.</b> No account and no telemetry.</p>
- <p><b style="color:var(--ink)">It really runs your program,</b> more than once. Not for commands that send, delete or charge anything.</p>
+ <p><b style="color:var(--ink)">Measured, not guessed.</b> <a href="https://github.com/hemenduroy/git-burn/blob/main/docs/guide.md#how-accurate-is-it">Accuracy</a></p>
+ <p><b style="color:var(--ink)">No account, no telemetry.</b></p>
+ <p><b style="color:var(--ink)">Runs your program.</b> Avoid commands that send, delete or charge.</p>
 </section>
 </main>
 <footer><span>git burn</span><a href="https://github.com/hemenduroy/git-burn">Source code</a><a href="https://github.com/hemenduroy/git-burn/issues">Report a problem</a><a href="llms.txt">llms.txt</a><a href="https://github.com/hemenduroy/git-burn/blob/main/LICENSE">MIT license</a></footer>

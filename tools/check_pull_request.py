@@ -53,7 +53,7 @@ def describe(result, command):
     if "dollars" in now:
         rows += [f"In dollars: ${before['dollars']:,.4g} → ${now['dollars']:,.4g} (estimate).", ""]
     if result["verdict"] == "no clear difference":
-        rows += ["The runs overlap or are under 3% apart, so this can be noise.", ""]
+        rows += ["Within noise.", ""]
     if result["same_output"] is False:
         rows += ["⚠️ It prints something else than before.", ""]
     rows += ["<table><tr><th>Now</th><th>Share</th><th>Line</th><th>Code</th></tr>"]

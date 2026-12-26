@@ -15,9 +15,7 @@ commits, measures every line, and shows you.
 
 ![Replay: the cost of each line changes from commit to commit](docs/replay.gif)
 
-Lines of code go down, commits go by, and the ★ marks the most expensive line. CPU runs from blue to
-orange, memory from purple to yellow, and dollars from green to red. Above, one
-commit added a slow search. Two commits later, a tiny fix removed it.
+★ marks the most expensive line in each commit.
 
 ## Install
 
@@ -69,7 +67,7 @@ git burn: 383 ms of CPU time
 <a id="agents"></a>
 ## Give it to your coding agent
 
-Agents like to say "this should be faster now". With git burn they measure first, and prove it after.
+Your agent measures first, and proves the result.
 
 ```sh
 git burn setup
@@ -144,19 +142,14 @@ jobs:
 
 ![The same heatmap for TypeScript, Go and Rust](docs/languages.png)
 
-Look at the Rust one. The needless copy costs 410 ms, and the lone `}` below it costs another
-228 ms, because that is where Rust frees it again. A list of slow functions does not show you that.
-
 `git burn` and `git burn compare` take the same commands. Python programs use your project's own
 `.venv`.
 
-Nothing to add to your code. Time spent inside a library counts toward **your line that called it**,
-because that is the line you can change.
+Time spent inside a library counts toward **your line that called it**.
 
 ## Good to know
 
-- **It is measured, not guessed.** No AI. We check it against programs that time their own lines: the
-  worst miss was 1 to 7 points, depending on the language. [See the numbers](docs/guide.md#how-accurate-is-it).
+- **Measured, not guessed.** Worst miss: 1 to 7 points, by language. [Accuracy](docs/guide.md#how-accurate-is-it).
 - **It really runs your program**, more than once. Use it on code you trust, and not on anything that sends,
   deletes or charges. Old commits run in a temporary copy, so your files are not touched.
 - **Nothing leaves your computer.** No account, no telemetry. [What goes online, and when](docs/guide.md#is-it-safe).
@@ -171,8 +164,7 @@ The [guide](docs/guide.md) has every option, how it works, and how to update or 
 ## Contributing
 
 Want another language? One function is enough. See [CONTRIBUTING.md](CONTRIBUTING.md). If it ever blames the
-wrong line, [please tell us](https://github.com/hemenduroy/git-burn/issues/new/choose): that is the bug
-we care about most.
+wrong line, [please tell us](https://github.com/hemenduroy/git-burn/issues/new/choose): please.
 
 If git burn found you a slow line, a [star](https://github.com/hemenduroy/git-burn) helps others find it.
 

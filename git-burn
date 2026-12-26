@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """git burn: git blame, but for what each line costs to run.
 
-  git burn app.py                  which lines cost the most, and who wrote them
-  git burn --commits 5 app.py      which commit made it slow? draws the heatmap
-  git burn compare app.py          did my edit help? compares with the last commit
-  git burn machine                 which machine your code runs on, for the dollars
-  git burn setup                   lets your coding agents use it: Claude, Codex, Cursor and others
+  git burn app.py                  the most expensive lines
+  git burn --commits 5 app.py      heatmap across the last 5 commits
+  git burn compare app.py          compare your edit with the last commit
+  git burn machine                 choose the machine for dollar estimates
+  git burn setup                   add it to your coding agents
 
 Runs your program for real. Also: app.ts, app.js, go run ., go test, cargo run.
 
@@ -14,7 +14,7 @@ Options go before the program:
   --mem                            memory instead of CPU time (Python only, slower)
   --json                           the result as JSON, for scripts and agents
 
-Guide, and where to report problems: https://github.com/hemenduroy/git-burn
+Guide and issues: https://github.com/hemenduroy/git-burn
 """
 import argparse
 import base64
@@ -780,7 +780,7 @@ def set_up_memray():
     kind, fingerprint = files[0]
     helper_version, helper_fingerprint = MEMRAY_HELPER
     os.makedirs(os.path.dirname(folder), exist_ok=True)
-    print("git burn: setting up memory measuring. This happens once.", file=sys.stderr, flush=True)
+    print("git burn: setting up memory measuring (first time only)", file=sys.stderr, flush=True)
     with tempfile.TemporaryDirectory(dir=os.path.dirname(folder)) as unfinished:
         ready = os.path.join(unfinished, "ready")
         for name, expected in (
@@ -865,8 +865,7 @@ def choose_memory_meter(paths, scratch):
         return MemrayMeter(paths, scratch)
     except (OSError, ImportError, zipfile.BadZipFile) as problem:
         meter = MemoryMeter(paths)
-        meter.note = ("This took the slow way of measuring memory, as the fast one could not be set "
-                      f"up: {printable(str(problem))}")
+        meter.note = f"Used the slow way of measuring memory: {printable(str(problem))}"
         return meter
 
 
@@ -2908,7 +2907,7 @@ def ask_for_machine():
     default, is_this_one = default_machine()
     looks = f"This computer: {default}." if is_this_one else (
         f"There is no price for this computer, so the closest is {default}.")
-    print("\nWhich machine does your code run on? git burn shows what each line costs there.\n"
+    print("\nWhich machine does your code run on?\n"
           f"{looks}\n\n"
           f"  Enter          {default}\n"
           "  a name         such as m7i.large or aws-lambda (all of them: git burn machines)\n"
@@ -2996,8 +2995,7 @@ def describe_price(machine):
 
 def price_note(machine):
     note = (f"Estimate: {machine['runs']:,.0f} runs on {machine['name']} "
-            f"({describe_price(machine)}).\nCounts only the CPU time used, as if that machine were "
-            "as fast as the one that measured.")
+            f"({describe_price(machine)}).\nCPU time only, at this computer's speed.")
     if machine["detected"] is None:
         note += f"\nThere is no price for {printable(machine['computer'] or 'this computer')} itself."
     return note + "\nTo change the machine: git burn machine"
@@ -3410,9 +3408,8 @@ def command_commits(arguments):
                 biggest_rise = describe_rise(before, after, price)
             else:
                 biggest_rise = (
-                    f"No clear rise: {rise[1]['commit'][:7]} looked more expensive, but not when it "
-                    "ran again.\nThe computer was probably busy, so other commits may be off too. For "
-                    "a cleaner heatmap,\nclose other programs and run this again.")
+                    f"No clear rise: {rise[1]['commit'][:7]} did not look more expensive when run again."
+                    "\nFor a cleaner heatmap, close other programs.")
     except KeyboardInterrupt:
         print("\ngit burn: stopped. The temporary copy was removed.", file=sys.stderr)
         sys.exit(130)
@@ -3420,9 +3417,7 @@ def command_commits(arguments):
         remove_folder(session)
 
     if len(measured) < len(commits):
-        print("\nSkipped commits are left out of the heatmap. Each commit runs in a clean copy: "
-              "files git does\nnot track, such as .env or local data, are not there, and it uses "
-              "the packages installed today.")
+        print("\nSkipped commits ran without untracked files, such as .env, and with today's packages.")
     if lacks_script and script_path is not None and os.path.isfile(script):
         print("To run today's copy of the script on every commit, add --keep-script.")
     if not measured:
@@ -3606,12 +3601,11 @@ def confirm_commits(options, root, commits):
         which += f" that changed {options.file}"
     print(f"This runs your program {runs} time(s) across the {which}:\n\n"
           f"  {command}\n\n"
-          "Every run is real. Anything it sends, deletes or writes elsewhere happens each time.")
+          "Anything it sends or deletes happens every run.")
     if options.count is None:
-        print("For more commits, say how many: git burn --commits 10 ...")
+        print("More commits: git burn --commits 10 ...")
     if len(commits) > 1:
-        print(f"If a commit looks more expensive, up to {2 * RUNS_TO_CHECK_A_RISE} more runs check "
-              "whether it really is.")
+        print(f"Up to {2 * RUNS_TO_CHECK_A_RISE} more runs confirm a rise.")
     if options.mem:
         print("Memory runs can be up to 10 times slower than normal.")
     if git("-C", root, "status", "--porcelain", "--untracked-files=no").strip():
@@ -4028,10 +4022,9 @@ def comparison_verdict(before, now):
     change = f"{format_cost(old, 'seconds')} -> {format_cost(new, 'seconds')} of CPU time"
     verdict = compare_runs(before, now)
     if verdict == "cheaper":
-        return f"CHEAPER: {1 - new / old:.0%} less, {change}. True in every one of the runs."
+        return f"CHEAPER: {1 - new / old:.0%} less, {change}. True in every run."
     if verdict == "more expensive":
-        return (f"MORE EXPENSIVE: {new / max(old, 1e-9) - 1:.0%} more, {change}. True in every one of "
-                "the runs.")
+        return (f"MORE EXPENSIVE: {new / max(old, 1e-9) - 1:.0%} more, {change}. True in every run.")
     return f"NO CLEAR DIFFERENCE: {change}, but the runs overlap or are under 3% apart."
 
 
@@ -4640,7 +4633,7 @@ table.replay{width:100%}
 <h1 id="title"></h1><p id="summary"></p>
 <div class="controls">
  <div class="modes"><button data-mode="cpu">CPU</button><button data-mode="mem">Memory</button><button data-mode="dollars">Dollars</button></div>
- <label><input id="hot" type="checkbox"> Focus: big nodes only</label>
+ <label><input id="hot" type="checkbox"> Big lines only</label>
  <button id="replay"></button>
  <button id="jump">Go to ★</button>
 </div>
@@ -4656,14 +4649,14 @@ table.replay{width:100%}
  <div class="track"><button id="play"></button><div class="timeline"><div id="totals"></div><input id="position" type="range" min="0" step="1" aria-label="Commit shown"></div></div>
 </div>
 <div class="scroll"><table id="table"></table></div>
-<div class="legend"><span>Low <i class="ramp" id="ramp"></i> High</span><span>★ king node: the most expensive line in that commit</span><span>0: too small to measure</span><span>Striped: line not in that commit</span><span id="changeKey"></span></div>
+<div class="legend"><span>Low <i class="ramp" id="ramp"></i> High</span><span>★ Most expensive</span><span>0 Too small to measure</span><span>Striped: not in that commit</span><span id="changeKey"></span></div>
 <p id="note" style="font-size:13px;margin-top:10px"></p>
 </main>
 <div id="tip" hidden></div>
 <script>
 const DATA = __DATA__;
 const RAMPS = __RAMPS__; // a different one for CPU, memory and dollars
-const ELSEWHERE = "Not on a line of this file: other files, starting up, or work the language does by itself, such as clearing memory.";
+const ELSEWHERE = "Time outside the lines of this file";
 const byId = (id) => document.getElementById(id);
 const versions = DATA.versions, last = versions.length - 1, base = Math.max(0, last - 1);
 let mode = versions.some((v) => "cpu" in v.total) ? "cpu" : "mem";
@@ -4717,7 +4710,7 @@ function whatIsMissing() {
 function priceNote() {
   const provider = byId("provider").value, runs = Number(byId("runs").value).toLocaleString("en-US");
   if (provider === BILL) return `Estimate: assumes your bill follows CPU time, and traffic stays the same as when ${nameOf(versions[base])} cost $${byId("bill").value}.`;
-  const rest = "Counts only the CPU time each line uses, as if that machine were as fast as the one that measured.";
+  const rest = "CPU time only, at the measuring computer's speed.";
   if (provider === OWN) return `Estimate: ${runs} runs at your own price. ${rest}`;
   const [name, cpus, hourly, watts] = machine;
   const start = DATA.machine.detected ? "" : `There is no price for the computer that measured this${DATA.machine.computer ? ` (${DATA.machine.computer})` : ""}. `;
@@ -4726,7 +4719,7 @@ function priceNote() {
   const price = `$${Number(hourly.toPrecision(4))} an hour for ${cpus === 1 ? "one CPU" : cpus + " CPUs"} (official price on ${DATA.pricesReadOn}${region})`;
   const extra = name.startsWith("AWS Lambda") ? " Lambda also charges for time spent waiting."
     : BURST_SIZES.test(name) ? " This size is made for short bursts: steady work is slowed down or costs extra." : "";
-  return `${start}Estimate: ${runs} runs on ${name}, ${price}. ${rest} Memory, traffic and idle time come on top.${extra}`;
+  return `${start}Estimate: ${runs} runs on ${name}, ${price}. ${rest}${extra}`;
 }
 const period = () => mode === "dollars" && byId("provider").value === BILL ? " a month" : "";
 
@@ -4817,10 +4810,10 @@ function drawTable() {
 
   byId("ramp").style.background = `linear-gradient(90deg, ${ramp.join(",")})`;
   table.style.setProperty("--glow", ramp[ramp.length - 1] + "88");
-  byId("changeKey").textContent = last > 0 ? `▲ red costs more, ▼ blue costs less than the commit before` : "";
+  byId("changeKey").textContent = last > 0 ? `▲ More ▼ Less than the commit before` : "";
   byId("note").textContent = mode === "dollars"
     ? priceNote()
-    : mode === "mem" ? "Memory each line was holding at the highest point seen." : "CPU time for one run. Small differences between runs are noise.";
+    : mode === "mem" ? "Peak memory held by each line" : "CPU time for one run";
 
   replayVersions = versions.map((_, at) => at).filter((at) => totals[at] !== null);
   byId("replay").hidden = replayVersions.length < 2;
