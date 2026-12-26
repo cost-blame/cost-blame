@@ -99,6 +99,6 @@ save "Chloe" "Sign every order"
 sed -i.bak -e 's/    vips = \[\]/    vips = set()/' -e 's/vips.append(/vips.add(/' shop.py
 save "Ana" "Use a set for VIPs"
 
-git burn --commits 4 --yes --bill 400 "$@" shop.py
+git burn --commits 4 --yes --machine m7i.large "$@" shop.py
 echo
-git burn top --dollars --bill 400
+git burn top --machine m7i.large

@@ -63,6 +63,18 @@ jobs:
           GIT_BURN_URL="file://$PWD/git-burn" sh install.sh
           "$HOME/.local/bin/git-burn" --version
 
+  computer:
+    # GitHub's Linux computers run on Azure, so this shows whether a cloud machine is recognized.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          head /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/product_name /sys/class/dmi/id/chassis_asset_tag
+          python3 -c 'import runpy; print(runpy.run_path("git-burn")["this_computer"]())'
+
   plugins:
     # Installs the plugin in both apps, from this repo, and lets Codex start its server.
     runs-on: ubuntu-latest

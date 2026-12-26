@@ -10,6 +10,8 @@ across commits. One Python file (`git-burn`), standard library only.
   together. People only get a plugin update when its version changes.
 - The repo itself is the plugin, for Claude (`.claude-plugin`) and Codex (`.codex-plugin`). Codex
   counts paths from the plugin's folder and does not fill in variables.
+- Prices sit in `git-burn` between two marker lines. Do not edit them there: run `python3
+  prices/update.py` before a release, and look at what it says has changed.
 - `git burn mcp` may only write protocol messages to standard output.
 - Never show a cost the tool did not measure. Label estimates as estimates.
 - Never write into the user's working tree except the HTML they asked for.

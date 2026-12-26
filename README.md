@@ -114,11 +114,36 @@ because that is the line you can change.
 - **A heatmap of lines and commits.** See when a line became expensive, and who changed it.
 - **Compare.** Know whether an edit helped, or whether it was noise.
 - **Replay.** Watch the heat move through your history.
-- **Dollars.** Type in your monthly bill to see an estimate of what each line costs you.
+- **Dollars.** Pick a machine and see what each line costs there. See [below](#what-does-a-line-cost-in-dollars).
 - **Focus.** Hide everything but the big ones.
 - **Memory.** `--mem` shows what each line was holding at the peak (Python only).
 
 <p align="center"><img src="docs/full-file.png" alt="Heatmap of one file across four commits, in dollars" width="820"></p>
+
+## What does a line cost in dollars?
+
+git burn recognizes the computer it runs on, and you can pick another in the dropdown or with
+`--machine`. It knows about 890, with official prices:
+
+| | Price used |
+|---|---|
+| **AWS, Azure, Google Cloud** | The provider's own price list: Linux, paid by the hour, eastern US (Google: Iowa) |
+| **Lambda, Fargate, Cloud Run, Cloudflare Workers, Vercel** | The provider's price for CPU time |
+| **Macs** | Electricity, from the power use Apple measured |
+| **PCs** | Electricity, from the chip's base power according to Intel or AMD |
+
+```sh
+git burn app.py --machine m7i.large --runs 5000000   # five million runs on AWS
+git burn machines                                    # everything it has a price for
+git config --global burn.machine aws-lambda          # always use this one
+```
+
+The sum is simple: **CPU time × price of one CPU × number of runs** (a million, unless you say
+otherwise). It is an estimate. It treats every machine as if it were as fast as the one that
+measured, and leaves out memory, traffic and idle time. Have a discount? Type in your own price. Or
+type in your monthly bill to split that over the lines.
+
+Prices are stored in git burn, with the date they were read, so it does not go online for them.
 
 Prefer the terminal? Who wrote the expensive lines, and how much do they add up to?
 
@@ -140,7 +165,8 @@ the command and ask first.
 
 - Each commit runs in a temporary copy that is removed afterwards. Your files, branch and
   uncommitted work are not touched.
-- Nothing leaves your computer. No account, no telemetry.
+- Nothing leaves your computer. No account, no telemetry. On an Azure or Google Cloud machine it asks
+  that machine for its own size, at an address that only exists inside it.
 - Measurements live in `.git/burn`, so they cannot be committed by accident.
 
 Only use `--commits` on repos you trust: it runs their old code, just like `git bisect run`.
@@ -194,7 +220,9 @@ Lines are matched between commits by comparing the text, and `git blame` says wh
 git config --global burn.commits 10               # look at 10 commits instead of 3 every time
 git burn --commits --file shop/orders.py app.py   # follow one file: only commits that changed it
 git burn --commits --keep-script bench.py         # run today's bench.py on every commit
-git burn --commits --bill 400 app.py              # start with a $400 monthly bill filled in
+git burn --commits --machine d2s_v5 app.py        # dollars on an Azure machine
+git burn --commits --bill 400 app.py              # or split a $400 monthly bill
+git config --global burn.electricity 0.30         # dollars per kWh, for Macs and PCs
 git burn --commits --mem app.py                   # memory too, much slower (Python)
 git burn map app.py                               # heatmap of what was measured before
 ```
@@ -231,7 +259,8 @@ The reason is printed next to it. The usual ones:
 - In Node, a function too large for V8 to optimize can be billed to the line that calls it.
 - A single slow Python operation that runs only once, such as adding two huge lists, can be billed
   to a line just after it.
-- Real cloud bills. Dollars are your bill, split by CPU time.
+- Real cloud bills. Dollars are an estimate from CPU time. For electricity, only about 20 common
+  Macs and PC chips are known; others start on a cloud machine until you pick one.
 </details>
 
 ## Contributing

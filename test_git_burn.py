@@ -1,5 +1,7 @@
 """Run with: python3 -m unittest -v"""
 import glob
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -11,6 +13,7 @@ import tempfile
 import time
 import unicodedata
 import unittest
+from unittest import mock
 
 TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "git-burn")
 
@@ -143,6 +146,75 @@ class GitBurnTest(RepoTest):
         self.assertIn("of $400.00 a month", output)
         self.assertIn("Ana", output)
 
+    def test_dollars_on_a_machine(self):
+        self.write("work.py", "for n in range(5_000_000): n * n\n")
+        self.burn("run", "work.py")
+        seconds = self.profile("cpu")["total"]
+
+        def dollars(*options):
+            result = self.burn("work.py", *options)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return float(re.search(r"of \$([\d.,]+)\n", result.stdout)[1].replace(",", ""))
+        # m7i.large has 2 CPUs, so one CPU for an hour is half of its price.
+        machines = self.burn("machines", "m7i.large").stdout
+        half, whole = map(float, re.search(r"m7i\.large +([\d.]+) +([\d.]+)", machines).groups())
+        self.assertAlmostEqual(half * 2, whole, places=3)
+        a_billion = dollars("--machine", "m7i.large", "--runs", "1e9")
+        self.assertAlmostEqual(a_billion / (seconds / 3600 * half * 1e9), 1, delta=0.01)
+        self.assertIn("1,000,000 runs", self.burn("work.py", "--dollars").stdout)
+
+        self.shell("git", "config", "burn.machine", "Standard_D2s_v5")
+        self.shell("git", "config", "burn.runs", "1e9")
+        self.assertIn("1,000,000,000 runs on D2s_v5", self.burn("top", "--dollars").stdout)
+        self.assertIn("on AWS Lambda", self.burn("work.py", "--machine", "aws-lambda").stdout)
+        self.burn("map", "work.py", "--machine", "aws-lambda")
+        self.assertEqual(self.map_data("work.py")["machine"]["key"], "aws-lambda")
+        self.assertIn("d2as_v5", self.burn("machines", "das_v5").stdout)
+
+        for options, problem in (
+                (["--machine", "m7i.larg"], "Did you mean m7i.large"),
+                (["--machine", "m7i.large", "--bill", "5"], "not both"),
+                (["--machine", "m7i.large", "--mem"], "only work with --dollars"),
+                (["--dollars", "--runs", "0"], "must be a number above 0")):
+            result = self.burn("work.py", *options)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(problem, result.stderr)
+
+    def test_recognizes_the_computer(self):
+        loader = importlib.machinery.SourceFileLoader("git_burn", TOOL)
+        burn = importlib.util.module_from_spec(importlib.util.spec_from_loader("git_burn", loader))
+        loader.exec_module(burn)
+        machines = burn.machines_by_key(burn.machine_groups(0.2))
+        count = sum(len(sizes) for families in burn.machine_groups(0.2).values()
+                    for sizes in families.values())
+        self.assertEqual(len(machines), count)  # no two share a name
+        for name, machine in machines.items():
+            self.assertTrue(0.0001 < machine["hourly"] / machine["cpus"] < 0.5, name)
+        for stand_in in burn.STAND_INS.values():
+            self.assertIn(stand_in, machines)
+
+        def recognize(files, answer=""):
+            read = {"/sys/class/dmi/id/" + name: text for name, text in files.items()}
+            with mock.patch.object(burn.sys, "platform", "linux"), \
+                    mock.patch.object(burn, "read_first_line", lambda path: read.get(path, "")), \
+                    mock.patch.object(burn, "ask_cloud", lambda path, header: answer), \
+                    mock.patch("builtins.open", mock.mock_open(read_data=files.get("cpu", ""))):
+                provider, name = burn.this_computer()
+            return provider, burn.machine_key(name)
+        self.assertEqual(recognize({"sys_vendor": "Amazon EC2", "product_name": "c7g.xlarge"}),
+                         ("AWS", "c7g.xlarge"))
+        self.assertEqual(recognize({"product_name": "Google Compute Engine"},
+                                   "projects/1/machineTypes/n2-standard-8"),
+                         ("Google Cloud", "n2-standard-8"))
+        self.assertEqual(recognize({"chassis_asset_tag": "7783-7084-3265-9085-8269-3286-77"},
+                                   "Standard_D4as_v5"), ("Azure", "d4as_v5"))
+        self.assertEqual(recognize({"cpu": "model name\t: Intel(R) Core(TM) i5-14400\n"}),
+                         ("PC", "core-i5-14400"))
+        self.assertEqual(recognize({"cpu": "model name\t: AMD Ryzen 7 9700X 8-Core Processor\n"}),
+                         ("PC", "ryzen-7-9700x"))
+        self.assertNotIn(recognize({"cpu": "model name\t: Intel(R) Core(TM) i5-14400F\n"})[1],
+                         machines)
+
     def test_refuses_when_file_changed(self):
         self.write("work.py", "for n in range(3_000_000): n * n\n")
         self.burn("run", "work.py")
@@ -268,6 +340,10 @@ class GitBurnTest(RepoTest):
         self.write("app.py", "for n in range(400_000): n * n\nfor n in range(900_000): n + n\n")
         result = self.burn("--commits", "2", "--yes", "app.py")
         self.assertIn("mostly app.py:2", result.stdout, result.stderr)
+        # The check runs older commits again, but the newest one is what `top` shows afterwards.
+        self.write("app.py", "for n in range(400_000): n * n\nprint(1)\n")
+        self.assertIn("mostly app.py:2", self.burn("--commits", "3", "--yes", "app.py").stdout)
+        self.assertNotIn("skipped", self.burn("top").stderr)
         worktrees = self.shell("git", "worktree", "list").stdout.strip().split("\n")
         self.assertEqual(len(worktrees), 1)
 

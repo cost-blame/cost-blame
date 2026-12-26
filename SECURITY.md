@@ -1,6 +1,8 @@
 # Security
 
 git burn runs your own program, on your own machine. It sends nothing anywhere.
+On an Azure or Google Cloud machine, it asks the machine's own metadata address (169.254.169.254) which
+size it is, to pick a price.
 
 Three things to know:
 
