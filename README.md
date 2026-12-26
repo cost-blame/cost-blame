@@ -123,7 +123,7 @@ because that is the line you can change.
 ## What does a line cost in dollars?
 
 git burn recognizes the computer it runs on, and you can pick another in the dropdown or with
-`--machine`. It knows about 890, with official prices:
+`--machine`. It knows about 1,300, with official prices:
 
 | | Price used |
 |---|---|

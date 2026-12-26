@@ -11,5 +11,5 @@
 - `git burn mcp`: lets coding agents measure, compare and search the history.
 - Replay: plays the heatmap from commit to commit.
 - CPU, memory (Python) and dollar views.
-- Dollars on about 890 machines from official prices: AWS, Azure, Google Cloud, serverless, Macs and
+- Dollars on about 1,300 machines from official prices: AWS, Azure, Google Cloud, serverless, Macs and
   PCs. The computer it runs on is recognized; `--machine`, a dropdown or `burn.machine` picks another.

@@ -74,6 +74,7 @@ jobs:
       - run: |
           head /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/product_name /sys/class/dmi/id/chassis_asset_tag
           python3 -c 'import runpy; print(runpy.run_path("git-burn")["this_computer"]())'
+          python3 git-burn machines azure | grep 'this computer'
 
   plugins:
     # Installs the plugin in both apps, from this repo, and lets Codex start its server.

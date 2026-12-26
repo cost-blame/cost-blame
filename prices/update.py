@@ -26,9 +26,9 @@ MOST_CPUS = 64
 AWS_EC2 = ("https://b0.p.awsstatic.com/pricing/2.0/meteredUnitMaps/ec2/USD/current/"
            "ec2-ondemand-without-sec-sel/US%20East%20(N.%20Virginia)/Linux/index.json")
 AWS_OFFERS = "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/{}/current/us-east-1/index.json"
-AWS_FAMILY = r"t3|t3a|t4g|[mcr][5-9](i|a|g)?"
+AWS_FAMILY = r"t3|t3a|t4g|[mcr][5-9](i|a|g)?d?"
 AZURE = "https://prices.azure.com/api/retail/prices?"
-AZURE_SIZE = r"Standard_((?:B|D|E|F)\d+(?:s|as|ps|ls|als|pls)_v[2-7])"
+AZURE_SIZE = r"Standard_((?:B|D|E|F)\d+[apl]{0,2}d?s_v[2-7])"
 GOOGLE = "https://cloud.google.com/products/compute/pricing/"
 GOOGLE_FAMILY = r"(?:e2|n1|n2|n2d|n4|n4a|n4d|c2|c2d|c3|c3d|c4|c4a|c4d|t2a|t2d)"
 GOOGLE_RUN = "https://cloud.google.com/run/pricing"
