@@ -31,6 +31,13 @@ class RepoTest(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
+        # So that no test reads or changes the settings of whoever runs it.
+        settings = tempfile.NamedTemporaryFile(delete=False)
+        settings.close()
+        self.addCleanup(os.unlink, settings.name)
+        own_settings = mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": settings.name})
+        own_settings.start()
+        self.addCleanup(own_settings.stop)
         self.shell("git", "init", "-q")
 
     def shell(self, *command):
@@ -1217,6 +1224,62 @@ class ScriptsAndAgentsTest(RepoTest):
                 self.assertIn(text, source.read(), name)
 
 
+class MachineChoiceTest(RepoTest):
+    """The machine is asked for once, and then used for every dollar figure."""
+
+    def chosen(self):
+        return self.shell("git", "config", "--get", "burn.machine").stdout.strip()
+
+    def answer_at_a_terminal(self, answers, *arguments):
+        """Runs git burn as somebody at a keyboard would, and returns what it showed."""
+        import pty
+        main, other = pty.openpty()
+        process = subprocess.Popen([sys.executable, TOOL, *arguments], cwd=self.folder.name,
+                                   stdin=other, stdout=other, stderr=other, close_fds=True)
+        os.close(other)
+        os.write(main, answers.encode())
+        shown = b""
+        while True:
+            try:
+                part = os.read(main, 4096)
+            except OSError:
+                part = b""
+            if not part:
+                break
+            shown += part
+        process.wait(timeout=30)
+        os.close(main)
+        return shown.decode("utf-8", "replace")
+
+    def test_asks_once_and_then_uses_it_everywhere(self):
+        self.write("shop.py", SLOW_SHOP)
+        self.assertNotIn("$", self.burn("shop.py").stderr)  # nobody to ask, nothing chosen
+        self.assertEqual(self.chosen(), "")
+        shown = self.answer_at_a_terminal("m7i.lage\nm7i.large\n", "shop.py")
+        self.assertIn("Which machine does your code run on?", shown)
+        self.assertIn("Did you mean m7i.large", shown)
+        self.assertRegex(shown, r"git burn: \$[\d.,]+, from")
+        self.assertEqual(self.chosen(), "m7i.large")
+        self.assertNotIn("Which machine", self.answer_at_a_terminal("", "shop.py"))
+        self.assertIn("m7i.large", self.burn("shop.py").stderr)
+        self.assertIn("dollars", json.loads(self.burn("--json", "shop.py").stdout))
+        self.write("shop.py", FAST_SHOP, commit=False)
+        compared = self.burn("compare", "--yes", "shop.py")
+        self.assertIn("In dollars: $", compared.stdout, compared.stderr)
+        self.burn("--commits", "1", "--yes", "shop.py")
+        self.assertTrue(self.map_data("shop.py")["dollarsAsked"])
+
+    def test_enter_keeps_this_computer_and_none_means_no_dollars(self):
+        self.write("shop.py", SLOW_SHOP)
+        self.answer_at_a_terminal("\n", "machine")
+        self.assertEqual(self.chosen(), load_tool().default_machine()[0])
+        self.assertEqual(self.burn("machine", "none").returncode, 0)
+        self.assertNotIn("$", self.burn("shop.py").stderr)
+        self.assertNotIn("Which machine", self.answer_at_a_terminal("", "shop.py"))
+        self.assertIn("there is no price", self.burn("machine", "abacus").stderr)
+        self.assertEqual(self.chosen(), "none")
+
+
 class McpTest(RepoTest):
     MODERN = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
               "io.modelcontextprotocol/clientCapabilities": {}}
@@ -1253,6 +1316,17 @@ class McpTest(RepoTest):
     def call(self, tool, **arguments):
         return self.ask("tools/call", {"name": tool, "arguments": arguments})["result"]
 
+    def test_asks_which_machine_and_remembers_the_answer(self):
+        self.write("shop.py", SLOW_SHOP)
+        first = self.call("measure", command=["shop.py"], directory=self.folder.name)
+        self.assertIn("call set_machine", first["content"][0]["text"])
+        self.assertTrue(self.call("set_machine", machine="abacus")["isError"])
+        self.assertFalse(self.call("set_machine", machine="aws-lambda")["isError"])
+        then = self.call("measure", command=["shop.py"], directory=self.folder.name)["content"][0]["text"]
+        self.assertIn("$", then)
+        self.assertIn("AWS Lambda", then)
+        self.assertNotIn("set_machine", then)
+
     def test_older_clients_start_with_initialize(self):
         for requested, expected in (("2025-06-18", "2025-06-18"), ("1999-01-01", "2025-11-25")):
             answer = self.ask("initialize", {
@@ -1262,7 +1336,7 @@ class McpTest(RepoTest):
         self.send({"method": "notifications/initialized"})
         self.assertEqual(self.ask("ping")["result"], {})
         tools = self.ask("tools/list")["result"]["tools"]
-        self.assertEqual([tool["name"] for tool in tools], ["measure", "compare", "commits"])
+        self.assertEqual([tool["name"] for tool in tools], ["set_machine", "measure", "compare", "commits"])
 
     def test_newer_clients_name_the_version_every_time(self):
         found = self.ask("server/discover", {"_meta": self.MODERN})["result"]

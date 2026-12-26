@@ -20,12 +20,24 @@ git burn --machine m7i.large app.py               # dollars; also works with --c
 git burn --commits --file shop/orders.py app.py   # follow one file: only commits that changed it
 ```
 
-Two settings save typing: `git config --global burn.commits 10` and `burn.machine m7i.large`.
+One setting saves typing: `git config --global burn.commits 10`.
 
 Options go before your program. Anything after it is passed on. No good program to run? Write a
 small benchmark. While it is not in git yet, `--commits` runs today's copy of it on every commit.
 
 ## What does a line cost in dollars?
+
+The first time you run it, and in `git burn setup` and the installer, git burn asks which machine your
+code runs on. Your answer is used everywhere: in the terminal, the heatmap, `compare`, JSON and the
+tools agents use. It is saved for all your projects, as `burn.machine` in your git settings.
+
+```sh
+git burn machine              # see it, and choose again
+git burn machine m7i.large    # choose without being asked; `none` shows CPU time only
+git config burn.machine aws-lambda   # something else for one project
+```
+
+A pull request check has no such settings, so give the Action `machine: m7i.large`.
 
 git burn recognizes the computer it runs on, and you can pick another in the dropdown or with
 `--machine`. It knows about 1,300, with official prices:
@@ -41,7 +53,7 @@ git burn recognizes the computer it runs on, and you can pick another in the dro
 git burn --machine m7i.large app.py           # on AWS
 git burn --dollars app.py                     # on this computer
 git burn machines                             # everything it has a price for
-git config --global burn.machine aws-lambda   # always use this one
+git burn machine aws-lambda                   # always use this one
 ```
 
 The sum is simple: **CPU time × price of one CPU × number of runs** (a million; the web page lets

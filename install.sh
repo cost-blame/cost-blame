@@ -33,6 +33,10 @@ main() {
     *":$folder:"*) echo "Try it in any repo: git burn app.py" ;;
     *) add_to_path ;;
   esac
+  # Asks which machine the code runs on, if somebody is there to answer.
+  if [ -t 1 ] && (: < /dev/tty) 2> /dev/null && ! git config --get burn.machine > /dev/null; then
+    "$folder/git-burn" machine < /dev/tty
+  fi
   echo "To let your coding agents use it: git burn setup"
 }
 

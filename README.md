@@ -29,6 +29,8 @@ Set up git burn, which measures what each line of code costs to run (https://git
 curl -fsSL https://raw.githubusercontent.com/hemenduroy/git-burn/main/install.sh | sh
 ~/.local/bin/git-burn setup --yes
 
+Ask me which machine my code runs on, and save my answer with: ~/.local/bin/git-burn machine NAME
+
 Then use ~/.local/bin/git-burn to find the most expensive line in this project. Pick a command that is safe to run a few times, and tell me which one. Show me what you find and how you would fix it, before you change anything. How to use it: https://hemenduroy.github.io/git-burn/for-agents.md
 ```
 
@@ -48,6 +50,9 @@ git burn app.py                 # which lines cost the most, and who wrote them?
 git burn --commits 5 app.py     # which of the last 5 commits made it slow?
 git burn compare app.py         # did my edit really help?
 ```
+
+The first time, git burn asks which machine your code runs on. Every result then shows what it costs
+there. Change it with `git burn machine`, or choose `none` to see CPU time only.
 
 ```console
 $ git burn shop.py
@@ -155,7 +160,7 @@ because that is the line you can change.
 - **It really runs your program**, more than once. Use it on code you trust, and not on anything that sends,
   deletes or charges. Old commits run in a temporary copy, so your files are not touched.
 - **Nothing leaves your computer.** No account, no telemetry. [What goes online, and when](docs/guide.md#is-it-safe).
-- **CPU, memory or dollars.** `--mem` shows memory (Python). `--machine m7i.large` shows dollars, from official
+- **CPU, memory or dollars.** `--mem` shows memory (Python). Dollars are for the machine you chose, from official
   prices for about 1,300 machines. [How that is worked out](docs/guide.md#what-does-a-line-cost-in-dollars).
 - **Not yet:** Windows, GPUs, and programs that never end, such as servers. [All limits](docs/guide.md#what-does-it-not-do-yet).
 
@@ -168,5 +173,7 @@ The [guide](docs/guide.md) has every option, how it works, and how to update or 
 Want another language? One function is enough. See [CONTRIBUTING.md](CONTRIBUTING.md). If it ever blames the
 wrong line, [please tell us](https://github.com/hemenduroy/git-burn/issues/new/choose): that is the bug
 we care about most.
+
+If git burn found you a slow line, a [star](https://github.com/hemenduroy/git-burn) helps others find it.
 
 [MIT](LICENSE)

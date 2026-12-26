@@ -20,8 +20,10 @@ def main():
         fetched = subprocess.run(["git", "fetch", "--quiet", "--deepen=1"])
         if fetched.returncode != 0:
             stop("could not get the commit before this one. Set `fetch-depth: 2` on actions/checkout.")
+    machine = os.environ.get("GIT_BURN_MACHINE", "")
+    price = [f"--machine={machine}"] if machine else []
     measured = subprocess.run(
-        [sys.executable, GIT_BURN, "compare", "--json", "--yes", "--with=HEAD^1", *command],
+        [sys.executable, GIT_BURN, "compare", "--json", "--yes", "--with=HEAD^1", *price, *command],
         stdout=subprocess.PIPE, encoding="utf-8")
     if measured.returncode != 0:
         stop("could not compare. The reason is above.")
@@ -48,6 +50,8 @@ def describe(result, command):
             f"**{milliseconds(before['total'])} → {milliseconds(now['total'])}** of CPU time "
             f"({result['change']:+.0%}), the middle of {result['runs']} runs each.", "",
             f"<code>{html.escape(command)}</code>", ""]
+    if "dollars" in now:
+        rows += [f"In dollars: ${before['dollars']:,.4g} → ${now['dollars']:,.4g} (estimate).", ""]
     if result["verdict"] == "no clear difference":
         rows += ["The runs overlap or are under 3% apart, so this can be noise.", ""]
     if result["same_output"] is False:

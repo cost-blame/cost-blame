@@ -6,6 +6,9 @@ inputs:
   run:
     description: "What to measure, as you would type it, such as: python bench.py"
     required: true
+  machine:
+    description: "Also show dollars, for the machine your code runs on, such as m7i.large"
+    default: ""
   fail:
     description: "Set to true to fail the check when it got more expensive. Otherwise it only warns."
     default: "false"
@@ -15,5 +18,6 @@ runs:
     - shell: bash
       env:
         GIT_BURN_RUN: ${{ inputs.run }}
+        GIT_BURN_MACHINE: ${{ inputs.machine }}
         GIT_BURN_FAIL: ${{ inputs.fail }}
       run: python3 "$GITHUB_ACTION_PATH/tools/check_pull_request.py"

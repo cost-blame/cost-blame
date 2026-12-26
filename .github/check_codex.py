@@ -25,6 +25,6 @@ skills = json.dumps(ask(3, "skills/list", {"cwds": [os.getcwd()]}))
 process.terminate()
 
 print("servers:", {name: sorted(server["tools"]) for name, server in servers.items()})
-assert sorted(servers["git-burn"]["tools"]) == ["commits", "compare", "measure"]
+assert sorted(servers["git-burn"]["tools"]) == ["commits", "compare", "measure", "set_machine"]
 assert "make-code-faster" in skills, skills
 print("Codex found the tools and the skill")

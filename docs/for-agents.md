@@ -13,6 +13,15 @@ curl -fsSL https://raw.githubusercontent.com/hemenduroy/git-burn/main/install.sh
 It installs one file for this user only, and needs git and Python 3.9 or later. The tools appear in the next
 chat. Until then, use the commands below, with the full path `~/.local/bin/git-burn`.
 
+## Ask which machine
+
+Ask the user which machine their code runs on, and save their answer. Every dollar figure then uses it.
+Do not guess it for them.
+
+```sh
+~/.local/bin/git-burn machine m7i.large   # their answer, or `none` for CPU time only
+```
+
 ## Use it
 
 1. Find a command that does realistic work for a second or more. If there is none, write a small

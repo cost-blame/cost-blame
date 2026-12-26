@@ -4,13 +4,13 @@
   git burn app.py                  which lines cost the most, and who wrote them
   git burn --commits 5 app.py      which commit made it slow? draws the heatmap
   git burn compare app.py          did my edit help? compares with the last commit
+  git burn machine                 which machine your code runs on, for the dollars
   git burn setup                   lets your coding agents use it: Claude, Codex, Cursor and others
 
 Runs your program for real. Also: app.ts, app.js, go run ., go test, cargo run.
 
 Options go before the program:
-  --machine m7i.large              dollars on that machine (list them: git burn machines)
-  --dollars                        dollars on this computer
+  --machine m7i.large              dollars on that machine, just this once
   --mem                            memory instead of CPU time (Python only, slower)
   --json                           the result as JSON, for scripts and agents
 
@@ -76,6 +76,7 @@ VERSIONS_KEPT = 100
 COMMITS_BY_DEFAULT = 3
 COMMITS_SETTING = "burn.commits"
 MACHINE_SETTING = "burn.machine"
+NO_MACHINE = "none"  # the choice to see CPU time only
 RUNS_SETTING = "burn.runs"
 ELECTRICITY_SETTING = "burn.electricity"
 RUNS_PRICED_BY_DEFAULT = 1_000_000
@@ -1044,7 +1045,10 @@ def measured_run(arguments):
 
     paths = RepoPaths(repo_root())
     # Before the script runs, so that a typing mistake shows right away.
-    machine = choose_machine(paths.root, options) if options.dollars or options.machine else None
+    if not options.scratch and not options.copy_of:
+        ask_once_for_machine(paths.root)
+    is_priced = not options.mem and shows_dollars(paths.root, options)
+    machine = choose_machine(paths.root, options) if is_priced else None
     kind = "mem" if options.mem else "cpu"
     # Looked up before the script runs, in case it changes the current folder.
     destination = profile_path(kind)
@@ -2865,6 +2869,90 @@ def positive_number(text, name):
     return number
 
 
+def wanted_machine(root, options):
+    """The machine asked for now, or else the one the user chose. None means CPU time only."""
+    wanted = options.machine or git_setting(root, MACHINE_SETTING)
+    return None if wanted == NO_MACHINE else wanted or None
+
+
+def shows_dollars(root, options):
+    return bool(options.dollars or wanted_machine(root, options))
+
+
+def default_machine():
+    """The machine of this computer, or one like it if it has no price. Returns (key, is_this_one)."""
+    provider, computer = this_computer()
+    detected = machine_key(computer)
+    if detected in machines_by_key(machine_groups(ELECTRICITY_PRICE)):
+        return detected, True
+    return STAND_INS.get(provider, STAND_INS["AWS"]), False
+
+
+def remember_machine(name):
+    """Saves the machine for every project of this user. Returns what is wrong with it, or None."""
+    key = machine_key(name)
+    machines = machines_by_key(machine_groups(ELECTRICITY_PRICE))
+    if key != NO_MACHINE and key not in machines:
+        close = difflib.get_close_matches(key, machines, n=3)
+        hint = f" Did you mean {' or '.join(close)}?" if close else ""
+        return f"there is no price for {printable(name)}.{hint} To see every machine: git burn machines"
+    saved = subprocess.run(["git", "config", "--global", MACHINE_SETTING, key], capture_output=True,
+                           encoding="utf-8", errors="replace")
+    if saved.returncode != 0:
+        return f"could not save it: {last_line(saved.stderr)}"
+    return None
+
+
+def ask_for_machine():
+    """Asks which machine the code runs on, and remembers it."""
+    default, is_this_one = default_machine()
+    looks = f"This computer: {default}." if is_this_one else (
+        f"There is no price for this computer, so the closest is {default}.")
+    print("\nWhich machine does your code run on? git burn shows what each line costs there.\n"
+          f"{looks}\n\n"
+          f"  Enter          {default}\n"
+          "  a name         such as m7i.large or aws-lambda (all of them: git burn machines)\n"
+          "  none           CPU time only, no dollars\n", file=sys.stderr)
+    for _attempt in range(3):
+        print("Machine: ", end="", file=sys.stderr, flush=True)
+        try:
+            answer = input().strip() or default
+        except (EOFError, KeyboardInterrupt):
+            print(file=sys.stderr)
+            return
+        problem = remember_machine(answer)
+        if problem is None:
+            print("Saved. To change it: git burn machine\n", file=sys.stderr)
+            return
+        print(problem, file=sys.stderr)
+
+
+def ask_once_for_machine(root):
+    """The first time somebody is there to answer, and no machine was chosen yet."""
+    if sys.stdin.isatty() and sys.stderr.isatty() and not git_setting(root, MACHINE_SETTING):
+        ask_for_machine()
+
+
+def command_machine(arguments):
+    parser = argparse.ArgumentParser(
+        prog="git burn machine",
+        description="The machine your code runs on, which the dollars are worked out for. Saved for "
+                    "all your projects. For one project only: git config "
+                    f"{MACHINE_SETTING} m7i.large")
+    parser.add_argument("name", nargs="?", help="such as m7i.large, aws-lambda or none")
+    options = parser.parse_args(arguments)
+    if options.name:
+        problem = remember_machine(options.name)
+        if problem:
+            fail(problem)
+        print(f"git burn now uses {machine_key(options.name)}.")
+        return
+    chosen = git("config", "--get", MACHINE_SETTING, check=False).strip()
+    print(f"Chosen machine: {chosen}" if chosen else "No machine chosen yet.")
+    if sys.stdin.isatty():
+        ask_for_machine()
+
+
 def choose_machine(root, options):
     """What dollars are based on: the machine asked for, the user's setting, or this computer."""
     electricity = ELECTRICITY_PRICE
@@ -2879,7 +2967,7 @@ def choose_machine(root, options):
     detected = machine_key(computer)
     if detected not in machines:
         detected = None
-    wanted = options.machine or git_setting(root, MACHINE_SETTING)
+    wanted = wanted_machine(root, options)
     if wanted:
         key = machine_key(wanted)
         if key not in machines:
@@ -2912,7 +3000,7 @@ def price_note(machine):
             "as fast as the one that measured.")
     if machine["detected"] is None:
         note += f"\nThere is no price for {printable(machine['computer'] or 'this computer')} itself."
-    return note + "\nFor another machine: --machine NAME. To see them all: git burn machines"
+    return note + "\nTo change the machine: git burn machine"
 
 
 def command_machines(arguments):
@@ -3075,7 +3163,7 @@ def map_data(root, path, versions, options, machine):
         columns.append({key: version[key] for key in ("label", "subject", "author", "total")})
     return {"path": path, "versions": columns, "rows": rows,
             "machine": machine, "pricesReadOn": PRICES_READ_ON,
-            "dollarsAsked": bool(options.dollars or options.machine)}
+            "dollarsAsked": shows_dollars(root, options)}
 
 
 def write_map(data, output_path):
@@ -3267,6 +3355,8 @@ def command_commits(arguments):
         parser.error("--mem only works with Python for now")
 
     root = forget_git_variables()
+    if not options.yes:
+        ask_once_for_machine(root)
     machine = choose_machine(root, options)
     script = None
     script_path = None
@@ -3314,7 +3404,10 @@ def command_commits(arguments):
             before, after, is_real = check_rise(*rise, lambda commit: measure_commit(
                 root, commit, language, python, script, script_path, cpu_only, session))
             if is_real:
-                biggest_rise = describe_rise(before, after)
+                price = None
+                if shows_dollars(root, options):
+                    price = dollars_per_cpu_second(machine) * machine["runs"]
+                biggest_rise = describe_rise(before, after, price)
             else:
                 biggest_rise = (
                     f"No clear rise: {rise[1]['commit'][:7]} looked more expensive, but not when it "
@@ -3422,7 +3515,7 @@ def keep_entry(kept):
     write_json(profile_path("history"), history)
 
 
-def describe_rise(before, after):
+def describe_rise(before, after, dollars_per_second=None):
     """Names the commit, and its line, that made the program more expensive."""
     rise = after["total"] - before["total"]
     old_costs = defaultdict(float)
@@ -3438,6 +3531,8 @@ def describe_rise(before, after):
             line_rises.append((cost - old_costs[path, code], path, int(number), code))
     text = (f"Biggest rise: {after['commit'][:7]} {printable(after['subject'][:60])}, "
             f"+{format_cost(rise, 'seconds')}")
+    if dollars_per_second:
+        text += f" ({format_dollars(rise * dollars_per_second)} more for a million runs)"
     if line_rises:
         line_rise, path, number, code = max(line_rises)
         if line_rise > 0.2 * rise:
@@ -3798,6 +3893,7 @@ def command_compare(arguments):
     parser.add_argument("--runs", type=int, default=5, help="runs of each version (default: 5)")
     parser.add_argument("--yes", action="store_true", help="do not ask before running")
     parser.add_argument("-m", dest="module", action="store_true", help="run a module")
+    add_price_options(parser)
     add_json_option(parser)
     parser.add_argument("target")
     parser.add_argument("target_arguments", nargs=argparse.REMAINDER)
@@ -3830,6 +3926,9 @@ def command_compare(arguments):
 
     module_flag = ["-m"] if options.module else []
     shown_command = shlex.join([*module_flag, options.target, *options.target_arguments])
+    if not options.yes:
+        ask_once_for_machine(root)
+    machine = choose_machine(root, options) if shows_dollars(root, options) else None
     print(f"This runs your program {2 * options.runs} times, half of them in a copy of "
           f"{commit[:7]}:\n\n  {shown_command}\n\nEvery run is real.")
     if not options.yes:
@@ -3873,6 +3972,15 @@ def command_compare(arguments):
         remove_folder(session)
 
     print("\n" + comparison_verdict(results["before"], results["now"]))
+    if machine:
+        rate = dollars_per_cpu_second(machine) * machine["runs"]
+        for name in results:
+            for result in results[name]:
+                result["dollars_per_second"] = rate
+                result["price_note"] = price_note(machine)
+        old, new = middle_run(results["before"])["total"], middle_run(results["now"])["total"]
+        print(f"In dollars: {format_dollars(old * rate)} -> {format_dollars(new * rate)} for "
+              f"{machine['runs']:,.0f} runs on {machine['name']} (estimate).")
     if is_new_script:
         print(f"{script_path} is not in {commit[:7]}, so both used today's copy.")
     if len(printed["before"]) > 1 or len(printed["now"]) > 1:
@@ -3960,7 +4068,17 @@ def command_setup(arguments):
         description="Adds git burn to the coding agents on this computer: Claude, Codex, GitHub "
                     "Copilot, Gemini, VS Code and Cursor.")
     parser.add_argument("--yes", action="store_true", help="do not ask first")
+    parser.add_argument("--machine", help="the machine your code runs on, such as m7i.large")
     options = parser.parse_args(arguments)
+    if options.machine:
+        problem = remember_machine(options.machine)
+        if problem:
+            fail(problem)
+    elif not options.yes:
+        ask_once_for_machine(".")
+    if not git("config", "--get", MACHINE_SETTING, check=False).strip():
+        print(f"Ask the user which machine their code runs on, then: git burn machine NAME\n"
+              f"Until then dollars are not shown. This computer: {default_machine()[0]}\n")
     found, cursor_settings, server = agent_setups()
     if not found and cursor_settings is None:
         fail(f"found no coding agent here. For others, see https://github.com/{GITHUB_REPO}#agents")
@@ -4029,6 +4147,8 @@ Use when code is slow or expensive to run: finds the slow line, and proves that 
 3. compare, before telling the user that something got faster. Report its verdict as it is, also
    when it finds no clear difference. If it warns that the output changed, the change may be wrong.
 4. Run the project's tests: these tools do not check that the code is correct.
+If a result says that no machine was chosen, ask the user which machine their code runs on, and call
+set_machine. Never choose it for them.
 Costs are CPU time. Waiting for a network, a disk or a database is not in them.
 Every tool really runs the program, so do not use one that sends, deletes or charges anything."""
 COMMAND_SCHEMA = {
@@ -4043,6 +4163,15 @@ DIRECTORY_SCHEMA = {
 TIMEOUT_SCHEMA = {"type": "integer", "minimum": 1, "maximum": 3600, "default": 300,
                   "description": "Stop everything after this many seconds."}
 MCP_TOOLS = [
+    {"name": "set_machine", "title": "Remember which machine the code runs on",
+     "description": "Saves the user's own answer to which machine their code runs on, for the dollar "
+                    "figures in all their projects. Ask them first: never guess it.",
+     "inputSchema": {
+         "type": "object", "required": ["machine"], "additionalProperties": False,
+         "properties": {
+             "machine": {"type": "string",
+                         "description": "Such as m7i.large, d2s_v5, n2-standard-2, aws-lambda, "
+                                        "apple-m4, or none for CPU time only."}}}},
     {"name": "measure", "title": "Find the most expensive lines",
      "description": "Runs a program as it is now, uncommitted edits included, and lists the lines "
                     "that use the most CPU time or memory, and who wrote them. For Python, "
@@ -4087,6 +4216,7 @@ MCP_TOOLS = [
                                 "benchmark that old commits do not have."},
              "timeout_seconds": TIMEOUT_SCHEMA}}},
 ]
+MEASURING_TOOLS = ("measure", "compare", "commits")
 for mcp_tool in MCP_TOOLS:
     # The program can do anything, so clients should ask before running it.
     mcp_tool["annotations"] = {"readOnlyHint": False, "destructiveHint": True,
@@ -4295,6 +4425,11 @@ class ToolCall:
         self.folder = None
 
     def run(self):
+        if self.name == "set_machine":
+            problem = remember_machine(self.arguments["machine"])
+            if problem:
+                raise ToolProblem(problem)
+            return f"Saved. git burn now uses {machine_key(self.arguments['machine'])}."
         directory = self.arguments.get("directory") or self.usual_directory()
         if not os.path.isdir(directory):
             raise ToolProblem(f"There is no folder {directory}")
@@ -4303,10 +4438,17 @@ class ToolCall:
         with tempfile.TemporaryDirectory(prefix="git-burn-") as folder:
             self.folder = os.path.realpath(folder)
             if self.name == "measure":
-                return self.measure(directory)
-            if self.name == "compare":
-                return self.compare(directory)
-            return self.commits(directory)
+                answer = self.measure(directory)
+            elif self.name == "compare":
+                answer = self.compare(directory)
+            else:
+                answer = self.commits(directory)
+        has_chosen = git("-C", directory, "config", "--get", MACHINE_SETTING, check=False).strip()
+        if not has_chosen and not self.arguments.get("machine"):
+            answer += ("\n\nNo machine was chosen yet, so dollars are not shown. Ask the user which "
+                       "machine their code runs on, then call set_machine. This computer is "
+                       f"{default_machine()[0]}.")
+        return answer
 
     def usual_directory(self):
         # Set by Claude Code. Its plugins do not always start in the user's project.
@@ -4925,6 +5067,8 @@ def main():
         print(f"git burn {VERSION}")
     elif arguments[0] == "run":
         command_run(arguments[1:])
+    elif arguments[0] == "machine":
+        command_machine(arguments[1:])
     elif arguments[0] == "machines":
         command_machines(arguments[1:])
     elif arguments[0] in COMMITS_WORDS:

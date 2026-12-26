@@ -5,6 +5,9 @@ description: Make a program use less CPU time or memory by measuring each line f
 
 # Make code faster and cheaper to run
 
+If a result says that no machine was chosen, ask the user which machine their code runs on, and save
+their answer with `set_machine` (or `git burn machine NAME`). Never choose it for them.
+
 Use the git-burn tools. Do not guess which line is slow, and do not say that something got faster
 without `compare`.
 
