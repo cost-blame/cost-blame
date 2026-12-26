@@ -281,8 +281,8 @@ class GitBurnTest(RepoTest):
         lines = result.stdout.split("\n")
         start = lines.index(next(line for line in lines if line.startswith("app.py  ")))
         rows = lines[start:start + 7]
-        self.assertRegex(rows[2], r"^    1 a = 1 +0 +0 $")
-        self.assertRegex(rows[3], r"^    2 print.*… +(0|\d ms) $")  # not in the first commit
+        self.assertRegex(rows[2], r"^    1 a = 1 +– +– $")
+        self.assertRegex(rows[3], r"^    2 print.*… +(–|[0-9.]+ ms) $")  # not in the first commit
         self.assertRegex(rows[4], r"^    3 for n in range.*★ \d+ ms +★ \d+ ms $")
         rows = [row for row in rows if "Not on a line" not in row]  # a sample while starting up
         self.assertRegex(rows[5], r"^      Whole run +\d+ ms +\d+ ms $")

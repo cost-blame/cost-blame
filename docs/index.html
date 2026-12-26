@@ -189,7 +189,7 @@ function draw(){
   rows.forEach(([,,costs],i)=>{
     const cost=costs[at], cell=lines[i].lastChild, step=Math.round(Math.sqrt((cost??0)/highest)*(ramp.length-1));
     lines[i].className="row"+(cost===null?" gone":cost===top?" star":"");
-    cell.textContent=cost===null?"":(cost===top?"★ ":"")+(cost>0?money(cost*rate):"0");
+    cell.textContent=cost===null?"":(cost===top?"★ ":"")+(cost>0?money(cost*rate):"–");
     cell.style.background=ramp[step];cell.style.color=step>3&&step<11?"#0b0b0b":"#fff";
   });
   count(commits[at][2]*rate);

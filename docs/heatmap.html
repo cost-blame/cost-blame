@@ -91,7 +91,7 @@ table.replay{width:100%}
  <div class="track"><button id="play"></button><div class="timeline"><div id="totals"></div><input id="position" type="range" min="0" step="1" aria-label="Commit shown"></div></div>
 </div>
 <div class="scroll"><table id="table"></table></div>
-<div class="legend"><span>Low <i class="ramp" id="ramp"></i> High</span><span>★ Most expensive</span><span>0 Too small to measure</span><span>Striped: not in that commit</span><span id="changeKey"></span></div>
+<div class="legend"><span>Low <i class="ramp" id="ramp"></i> High</span><span>★ Most expensive</span><span>– Too quick to be caught</span><span>Striped: not in that commit</span><span id="changeKey"></span></div>
 <p id="note" style="font-size:13px;margin-top:10px"></p>
 </main>
 <div id="tip" hidden></div>
@@ -179,8 +179,10 @@ function format(value) {
     const digits = value >= 10 ? 0 : value >= 1 || value <= 0 ? 2 : Math.max(2, 1 - Math.floor(Math.log10(value)));
     return "$" + value.toLocaleString("en-US", {minimumFractionDigits: digits, maximumFractionDigits: digits});
   }
-  if (mode === "mem") return value >= 1048576 ? (value / 1048576).toFixed(1) + " MB" : Math.round(value / 1024) + " KB";
-  return value >= 1 ? value.toFixed(2) + " s" : Math.round(value * 1000) + " ms";
+  // Two digits below 10, so that nothing small shows as 0.
+  const few = (number) => number >= 10 || number <= 0 ? String(Math.round(number)) : number.toFixed(1 - Math.floor(Math.log10(number)));
+  if (mode === "mem") return value >= 1048576 ? (value / 1048576).toFixed(1) + " MB" : value > 0 && value < 1024 ? Math.round(value) + " B" : few(value / 1024) + " KB";
+  return value >= 1 ? value.toFixed(2) + " s" : few(value * 1000) + " ms";
 }
 function mix(from, to, amount) {
   const part = (hex, at) => parseInt(hex.slice(at, at + 2), 16);
@@ -191,6 +193,7 @@ function inkOn(color) {
   const [r, g, b] = rgb.map((c) => (c / 255) <= 0.04045 ? c / 255 / 12.92 : ((c / 255 + 0.055) / 1.055) ** 2.4);
   return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.18 ? "#0b0b0b" : "#ffffff";
 }
+const notCaught = (code) => /^\s*($|#|\/\/)/.test(code) ? "" : "–"; // nothing to run on a blank line or comment
 function paint(cell, color) { cell.style.background = color; cell.style.color = inkOn(color); }
 function add(parent, tag, className, text) {
   const node = document.createElement(tag);
@@ -282,7 +285,7 @@ function drawTable() {
       if (cost === null) { add(tr, "td", "cell absent"); return; }
       const cell = add(tr, "td", "cell");
       const isHeaviest = cost > 0 && cost === heaviest[at];
-      cell.textContent = (isHeaviest ? "★ " : "") + (cost > 0 ? format(cost) : "0");
+      cell.textContent = (isHeaviest ? "★ " : "") + (cost > 0 ? format(cost) : notCaught(row.code));
       if (isHeaviest) cell.classList.add("heaviest");
       paint(cell, colorOf(cost));
       const percent = Math.round(cost / (totals[at] || 1) * 100);
@@ -392,7 +395,7 @@ function drawReplay(table, {costs, totals, heaviest, isHot, colorOf}) {
         cell.removeAttribute("data-tip");
         cell.removeAttribute("tabindex");
       } else {
-        cell.textContent = (isHeaviest ? "★ " : "") + (cost > 0 ? format(cost) : "0");
+        cell.textContent = (isHeaviest ? "★ " : "") + (cost > 0 ? format(cost) : notCaught(row.code));
         paint(cell, colorOf(cost));
         const percent = Math.round(cost / (totals[at] || 1) * 100);
         cell.dataset.tip = `${format(cost)}, ${percent}% of ${nameOf(version)}. Line by ${row.owner}.`;
