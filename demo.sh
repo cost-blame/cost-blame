@@ -101,4 +101,4 @@ save "Ana" "Use a set for VIPs"
 
 git burn --commits 4 --yes --machine m7i.large "$@" shop.py
 echo
-git burn top --machine m7i.large
+git burn --machine m7i.large shop.py

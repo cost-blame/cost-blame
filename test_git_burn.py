@@ -139,44 +139,49 @@ class GitBurnTest(RepoTest):
         result = self.burn("run", "--mem", "work.py")
         self.assertIn("missed a short spike to 40", result.stderr)
 
-    def test_dollars_add_up_to_the_bill(self):
-        self.write("work.py", "for n in range(5_000_000): n * n\n")
-        self.burn("run", "work.py")
-        output = self.burn("work.py", "--dollars", "--bill", "400").stdout
-        self.assertIn("of $400.00 a month", output)
-        self.assertIn("Ana", output)
+    def test_memory_leaves_the_program_alone(self):
+        self.write("work.py", (
+            "import os, signal, subprocess, sys, time\n"
+            "kept = [bytearray(9_000_000) for n in range(6) if time.sleep(0.03) is None]\n"
+            "child = subprocess.Popen(['sh', '-c', 'sleep 0.3; echo child ran'], stdout=-1)\n"
+            "kept.append(bytearray(30_000_000)); time.sleep(0.1)  # a high point while it runs\n"
+            "print(child.communicate()[0])\n"
+            "try:\n"
+            "    os.wait()\n"
+            "except ChildProcessError:\n"
+            "    print('no unknown children')\n"
+            "sys.exit(3)\n"))
+        result = self.burn("--mem", "work.py")
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn("child ran", result.stdout)
+        self.assertIn("no unknown children", result.stdout)
+        self.assertAlmostEqual(self.profile("mem")["files"]["work.py"]["lines"]["2"] / 1e6, 54, delta=1)
 
     def test_dollars_on_a_machine(self):
         self.write("work.py", "for n in range(5_000_000): n * n\n")
-        self.burn("run", "work.py")
-        seconds = self.profile("cpu")["total"]
 
         def dollars(*options):
-            result = self.burn("work.py", *options)
+            result = self.burn(*options, "work.py")
             self.assertEqual(result.returncode, 0, result.stderr)
-            return float(re.search(r"of \$([\d.,]+)\n", result.stdout)[1].replace(",", ""))
+            shown = re.search(r"git burn: \$([\d.,]+), from", result.stderr)[1]
+            return float(shown.replace(",", "")), self.profile("cpu")["total"], result.stderr
         # m7i.large has 2 CPUs, so one CPU for an hour is half of its price.
         machines = self.burn("machines", "m7i.large").stdout
         half, whole = map(float, re.search(r"m7i\.large +([\d.]+) +([\d.]+)", machines).groups())
         self.assertAlmostEqual(half * 2, whole, places=3)
-        a_billion = dollars("--machine", "m7i.large", "--runs", "1e9")
-        self.assertAlmostEqual(a_billion / (seconds / 3600 * half * 1e9), 1, delta=0.01)
-        self.assertIn("1,000,000 runs", self.burn("work.py", "--dollars").stdout)
+        shown, seconds, text = dollars("--machine", "m7i.large")
+        self.assertAlmostEqual(shown / (seconds / 3600 * half * 1e6), 1, delta=0.02)
+        self.assertIn("1,000,000 runs on m7i.large", text)
 
         self.shell("git", "config", "burn.machine", "Standard_D2s_v5")
         self.shell("git", "config", "burn.runs", "1e9")
-        self.assertIn("1,000,000,000 runs on D2s_v5", self.burn("top", "--dollars").stdout)
-        self.assertIn("on AWS Lambda", self.burn("work.py", "--machine", "aws-lambda").stdout)
-        self.burn("map", "work.py", "--machine", "aws-lambda")
-        self.assertEqual(self.map_data("work.py")["machine"]["key"], "aws-lambda")
+        self.assertIn("1,000,000,000 runs on D2s_v5", dollars("--dollars")[2])
+        self.assertIn("on AWS Lambda", dollars("--machine", "aws-lambda")[2])
         self.assertIn("d2as_v5", self.burn("machines", "das_v5").stdout)
 
-        for options, problem in (
-                (["--machine", "m7i.larg"], "Did you mean m7i.large"),
-                (["--machine", "m7i.large", "--bill", "5"], "not both"),
-                (["--machine", "m7i.large", "--mem"], "only work with --dollars"),
-                (["--dollars", "--runs", "0"], "must be a number above 0")):
-            result = self.burn("work.py", *options)
+        for options, problem in ((["--machine", "m7i.larg"], "Did you mean m7i.large"),
+                                 (["--machine", "m7i.large", "--mem"], "do not work with --mem")):
+            result = self.burn(*options, "work.py")
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(problem, result.stderr)
 
@@ -232,34 +237,34 @@ class GitBurnTest(RepoTest):
         self.assertNotIn(recognize({"cpu": "model name\t: Intel(R) Core(TM) i5-14400F\n"})[1],
                          machines)
 
-    def test_refuses_when_file_changed(self):
+    def test_shows_who_wrote_the_line(self):
         self.write("work.py", "for n in range(3_000_000): n * n\n")
-        self.burn("run", "work.py")
-        self.write("work.py", "# new\nfor n in range(3_000_000): n * n\n", commit=False)
-        result = self.burn("work.py")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("changed since", result.stderr)
+        commit = self.shell("git", "rev-parse", "HEAD").stdout[:7]
+        self.assertRegex(self.burn("work.py").stderr, commit + r" Ana +work\.py:1 +for n in")
+        self.write("work.py", "a = 1\nfor n in range(3_000_000): n * n + a\n", commit=False)
+        self.assertRegex(self.burn("work.py").stderr, r"------- uncommitted +work\.py:2 ")
 
     def test_script_arguments_exit_code_and_untracked_file(self):
         self.write("work.py", (
             "import sys\n"
             "for n in range(3_000_000): n * n\n"
-            "sys.exit(int(sys.argv[1]))\n"), commit=False)
-        self.assertEqual(self.burn("run", "work.py", "7").returncode, 7)
-        self.assertIn("untracked", self.burn("work.py").stdout)
+            "sys.exit(int(sys.argv[2]))\n"), commit=False)
+        result = self.burn("work.py", "--mem", "7")  # what comes after the program is for it
+        self.assertEqual(result.returncode, 7)
+        self.assertIn("untracked", result.stderr)
+        self.assertIn("of CPU time", result.stderr)
 
     def test_script_that_uses_almost_no_cpu(self):
         self.write("work.py", "print('hi')\n")
-        self.assertEqual(self.burn("run", "work.py").returncode, 0)
-        for command in (["work.py"], ["top"], ["top", "--dollars", "--bill", "5"]):
-            self.assertNotIn("Traceback", self.burn(*command).stderr)
+        for options in ([], ["--dollars"], ["--mem"]):
+            result = self.burn(*options, "work.py")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
 
     def test_map_lines_up_versions_and_keeps_removed_lines(self):
         self.write("work.py", "a = 1\nfor n in range(3_000_000): n * n\nb = 2\n")
-        self.burn("run", "work.py")
         self.write("work.py", "new = 0\na = 1\nfor n in range(1_000_000): n + n  # </script>\nb = 2\n")
-        self.burn("run", "work.py")
-        result = self.burn("map", "work.py")
+        result = self.burn("--commits", "2", "--yes", "work.py")
         self.assertEqual(result.returncode, 0, result.stderr)
         data = self.map_data("work.py")
         self.assertEqual([row["number"] for row in data["rows"]], [1, 2, None, 3, 4])
@@ -270,15 +275,14 @@ class GitBurnTest(RepoTest):
 
     def test_script_that_changes_folder(self):
         self.write("work.py", "import os\nos.chdir('/')\nfor n in range(1_000_000): n * n\n")
-        result = self.burn("run", "work.py")
+        result = self.burn("work.py")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.burn("map", "work.py").returncode, 0)
+        self.assertIn("work.py:3", result.stderr)
 
     def test_page_break_characters_do_not_shift_lines(self):
         self.write("work.py", "a = 1\n\f\nfor n in range(1_000_000): n * n\n")
-        self.burn("run", "work.py")
-        self.assertEqual(self.burn("work.py").returncode, 0)
-        self.burn("map", "work.py")
+        self.assertIn("work.py:3", self.burn("work.py").stderr)
+        self.burn("--commits", "1", "--yes", "work.py")
         costs = [row["cpu"][0] for row in self.map_data("work.py")["rows"]]
         self.assertEqual(len(costs), 3)
         self.assertGreater(costs[2], 0)
@@ -310,20 +314,22 @@ class GitBurnTest(RepoTest):
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = result.stdout.split("\n")
         start = lines.index(next(line for line in lines if line.startswith("app.py  ")))
-        rows = lines[start:start + 6]
+        rows = lines[start:start + 7]
         self.assertRegex(rows[2], r"^    1 a = 1 +0 +0 $")
         self.assertRegex(rows[3], r"^    2 print.*… +(0|\d ms) $")  # not in the first commit
         self.assertRegex(rows[4], r"^    3 for n in range.*★ \d+ ms +★ \d+ ms $")
+        rows = [row for row in rows if "Not on a line" not in row]  # a sample while starting up
         self.assertRegex(rows[5], r"^      Whole run +\d+ ms +\d+ ms $")
         self.assertNotIn("\033", result.stdout)
         environment = {**os.environ, "FORCE_COLOR": "1", "COLUMNS": "50", "COLORTERM": ""}
         environment.pop("NO_COLOR", None)
-        colored = subprocess.run([sys.executable, TOOL, "map", "app.py"], cwd=self.folder.name,
+        colored = subprocess.run([sys.executable, TOOL, "--commits", "2", "--yes", "app.py"], cwd=self.folder.name,
                                  env=environment, capture_output=True, text=True).stdout
         self.assertIn("48;5;208m", colored)  # orange, the highest heat for CPU
         narrow = re.sub(r"\033\[[\d;]*m", "", colored).split("\n")
+        narrow = narrow[next(n for n, line in enumerate(narrow) if line.startswith("app.py  ")):]
         self.assertTrue(any("★" in line for line in narrow))
-        for line in narrow[1:7]:
+        for line in narrow[:6]:
             wide = sum(unicodedata.east_asian_width(character) == "W" for character in line)
             self.assertLessEqual(len(line) + wide, 50)
 
@@ -360,7 +366,6 @@ class GitBurnTest(RepoTest):
         # The check runs older commits again, but the newest one is what `top` shows afterwards.
         self.write("app.py", "for n in range(400_000): n * n\nprint(1)\n")
         self.assertIn("mostly app.py:2", self.burn("--commits", "3", "--yes", "app.py").stdout)
-        self.assertNotIn("skipped", self.burn("top").stderr)
         worktrees = self.shell("git", "worktree", "list").stdout.strip().split("\n")
         self.assertEqual(len(worktrees), 1)
 
@@ -415,7 +420,7 @@ class CommitsTest(RepoTest):
         self.shell("git", "add", "staged.txt")
         self.write("work.py", "unfinished edit", commit=False)
         before = self.state()
-        result = self.commits("3", "--yes", "--bill", "400", "work.py", "hello")
+        result = self.commits("3", "--yes", "--machine", "aws-lambda", "work.py", "hello")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("uncommitted edits are not included", result.stdout)
         self.assertIn("work.py.burn.html", result.stdout)
@@ -425,7 +430,7 @@ class CommitsTest(RepoTest):
         self.assertEqual([row["code"] for row in data["rows"]],
                          ["import sys", self.LOOP.strip(), "print(sys.argv[1])"])
         self.assertTrue(all(cost > 0 for cost in data["rows"][1]["cpu"]))
-        self.assertEqual(data["bill"], 400)
+        self.assertEqual(data["machine"]["key"], "aws-lambda")
         self.assert_cleaned_up(before)
 
     def test_skips_commits_that_fail_or_lack_the_script(self):
@@ -521,10 +526,7 @@ class CommitsTest(RepoTest):
             "for n in range(300_000): n * n\n"
             "runpy.run_path('my lib.py')['work']()\n"), commit=False)
         before = self.state()
-        result = self.commits("5", "--yes", "bench.py")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("add --keep-script", result.stdout)
-        result = self.commits("5", "--yes", "--keep-script", "--file", "my lib.py", "bench.py")
+        result = self.commits("5", "--yes", "--file", "my lib.py", "bench.py")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         data = self.map_data("my lib.py")
         self.assertEqual(len(data["versions"]), 2)
@@ -534,6 +536,12 @@ class CommitsTest(RepoTest):
             for entry in json.load(source):
                 self.assertNotIn("bench.py", entry["files"])
         self.assert_cleaned_up(before)
+        self.shell("git", "add", "bench.py")
+        self.shell("git", "-c", "user.name=Ana", "-c", "user.email=a@example.com",
+                   "commit", "-qm", "bench")
+        self.assertIn("add --keep-script", self.commits("5", "--yes", "bench.py").stdout)
+        result = self.commits("5", "--yes", "--keep-script", "bench.py")
+        self.assertNotIn("skipped", result.stdout)
 
     def test_memory_module_and_hooks(self):
         hook = os.path.join(self.folder.name, ".git", "hooks", "post-checkout")

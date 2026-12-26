@@ -3,6 +3,7 @@
 ## 0.1.0 (not released yet)
 
 - Cost per line for Python, JavaScript, TypeScript, Go and Rust.
+- `git burn app.py`: the most expensive lines, with their commit and author.
 - `git burn --commits 5`: measures past commits (3 if you give no number) and draws a heatmap of lines and commits.
 - It runs a commit again before naming it as the biggest rise.
 - The heatmap shows in the terminal, and as a web page.

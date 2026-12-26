@@ -55,7 +55,7 @@ jobs:
           python3 -m venv .venv && .venv/bin/pip install -q six
           echo 'import six; print(sum(n * n for n in range(3_000_000)))' > app.py
           git burn --version
-          git burn run app.py
+          git burn app.py
           printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | git burn mcp | grep -q measure
           pipx uninstall git-burn
       - name: Install with the script

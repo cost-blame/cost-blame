@@ -1,27 +1,26 @@
 #!/usr/bin/env python3
 """git burn: git blame, but for what each line costs to run.
 
-  git burn --commits app.py [args]     measure the last 3 commits, draw the heatmap
-  git burn --commits 10 app.py [args]  the same for 10 commits
-  git burn run app.py [args...]        measure CPU time while the script runs
-  git burn compare app.py [args]       did my edit help? compares with the last commit
-  git burn run --mem app.py [args...]  measure memory instead (Python only)
-  git burn run app.ts                  also: app.js, go run ., go test, cargo run
-  git burn app.py                      CPU per line, next to who wrote it
-  git burn app.py --mem                memory per line
-  git burn app.py --dollars            dollars per line, on this computer
-  git burn app.py --machine m7i.large  the same on a cloud machine, from official prices
-  git burn app.py --dollars --bill 400 split a $400 monthly bill across lines instead
-  git burn machines [name]             every machine it has a price for
-  git burn top [--mem | --dollars]     leaderboard by author
-  git burn map app.py                  heatmap of what was measured before
-  git burn mcp                         lets coding agents use all this (an MCP server)
+  git burn app.py                  which lines cost the most, and who wrote them
+  git burn --commits 5 app.py      which commit made it slow? draws the heatmap
+  git burn compare app.py          did my edit help? compares with the last commit
+  git burn mcp                     lets coding agents use all this (an MCP server)
+
+Runs your program for real. Also: app.ts, app.js, go run ., go test, cargo run.
+
+Options go before the program:
+  --machine m7i.large              dollars on that machine (list them: git burn machines)
+  --dollars                        dollars on this computer
+  --mem                            memory instead of CPU time (Python only, slower)
 """
 import argparse
 import base64
 import bisect
+import contextlib
 import ctypes
 import difflib
+import functools
+import gc
 import gzip
 import hashlib
 import json
@@ -43,6 +42,7 @@ import time
 import unicodedata
 import tracemalloc
 import urllib.parse
+import warnings
 from collections import defaultdict
 
 VERSION = "0.1.0"
@@ -52,8 +52,18 @@ LINE_TIMING_NANOSECONDS = 500_000
 MOST_LINES_TIMED = 2000
 LONG_LINE_NANOSECONDS = 100_000
 MEMORY_CHECK_SECONDS = 0.01
-MEMORY_GROWTH_BEFORE_SNAPSHOT = 1.05
+MEMORY_GROWTH_BEFORE_FREEZE = 1.05
 MEMORY_STACK_DEPTH = 25
+# Python's memory tracer finds the line number of every caller at every allocation, by reading the
+# caller's code from the top. This file is long, so it must not be one of the callers: that made
+# it 5 times slower.
+MEMORY_LAUNCHER = (
+    "import sys; path = sys.argv.pop(1); sys.path[0] = path.rpartition('/')[0]\n"
+    "from importlib import machinery, util\n"
+    "loader = machinery.SourceFileLoader('git_burn', path); sys.dont_write_bytecode = True\n"
+    "module = util.module_from_spec(util.spec_from_loader('git_burn', loader))\n"
+    "loader.exec_module(module); sys.dont_write_bytecode = False\n"
+    "with module.measured_run(sys.argv[2:]) as run: run()")
 MISSED_PEAK_SHARE = 0.8
 VERSIONS_KEPT = 100
 COMMITS_BY_DEFAULT = 3
@@ -66,7 +76,8 @@ RUNS_PRICED_BY_DEFAULT = 1_000_000
 STAND_INS = {"AWS": "m7i.large", "Azure": "d2s_v5", "Google Cloud": "n2-standard-2"}
 COMMITS_WORDS = ("--commits", "-commits", "commits")
 RESULT_FILE = "result.json"
-LINES_AFTER_RUN = 5
+LINES_AFTER_RUN = 10
+LINES_AFTER_COMPARE = 5
 MOST_LINES_REPORTED = 50
 SECONDS_TO_STOP = 3
 SECONDS_TO_CLEAN_UP = 20
@@ -99,6 +110,7 @@ RAMPS_256 = {
 CELL_WIDTH = 10
 NARROWEST_CODE = 20
 SHORT_GO_RUN = 0.5  # seconds: fewer than 50 samples
+SHORT_RUN = 0.3
 SKIPPED_FOLDERS = {"site-packages", "dist-packages", ".venv", "venv", "node_modules", "vendor", ".git"}
 
 # --- Prices, written by prices/update.py ---
@@ -682,7 +694,12 @@ class CpuMeter:
 
 
 class MemoryMeter:
-    """Records which repo lines were holding memory at the highest point seen."""
+    """Records which repo lines were holding memory at the highest point seen.
+
+    Listing what is held takes seconds, so it is not done while the script runs. Each new high
+    point is kept as a frozen copy of the process, which takes the system a few milliseconds.
+    Only the last copy is asked for its list, after the script has ended.
+    """
 
     unit = "bytes"
 
@@ -691,55 +708,138 @@ class MemoryMeter:
         self.cost_by_line = defaultdict(float)
         self.total = 0.0
         self.highest_seen = 0
-        self.snapshot = None
+        self.frozen_copy = None  # (pipe that asks it for the list, pipe with its answer)
         self.missed_peak = 0  # the real peak, if it was too short to be caught
         self.finished = threading.Event()
 
     def start(self):
-        signal.signal(signal.SIGPROF, self._snapshot_if_higher)
+        signal.signal(signal.SIGPROF, self._freeze_if_higher)
         tracemalloc.start(MEMORY_STACK_DEPTH)
         self.thread = threading.Thread(target=self._watch, daemon=True)
         self.thread.start()
 
     def _watch(self):
-        # Only asks for a snapshot. The signal handler takes it on the main thread, which
-        # pauses the script. Otherwise the script could free the memory just before it.
+        # The signal handler makes the copy on the main thread, which pauses the script.
+        # Otherwise the script could free the memory just before it.
         while not self.finished.wait(MEMORY_CHECK_SECONDS):
             if self._is_higher():
                 signal.pthread_kill(threading.main_thread().ident, signal.SIGPROF)
 
     def _is_higher(self):
         current_bytes, _peak = tracemalloc.get_traced_memory()
-        return current_bytes > self.highest_seen * MEMORY_GROWTH_BEFORE_SNAPSHOT
+        return current_bytes > self.highest_seen * MEMORY_GROWTH_BEFORE_FREEZE
 
-    def _snapshot_if_higher(self, _signal_number=None, _frame=None):
+    def _freeze_if_higher(self, _signal_number=None, _frame=None):
         if self._is_higher():
             current_bytes, _peak = tracemalloc.get_traced_memory()
+            self._let_go()  # of the old copy, before making another
+            self._freeze()
             self.highest_seen = current_bytes
-            self.snapshot = None  # free the old one before taking another
-            self.snapshot = tracemalloc.take_snapshot()
+
+    def _let_go(self):
+        if self.frozen_copy is not None:
+            for pipe in self.frozen_copy:
+                os.close(pipe)
+            self.frozen_copy = None
+
+    def _freeze(self):
+        question_out, question_in = os.pipe()
+        answer_out, answer_in = os.pipe()
+        with warnings.catch_warnings():
+            # Python warns about copying a process with threads. The copy uses none of them.
+            warnings.simplefilter("ignore")
+            child = os.fork()
+            if child == 0:
+                try:
+                    # A child of a child, so that the script never sees a child it did not start.
+                    if os.fork() == 0:
+                        self._wait_as_frozen_copy(question_out, answer_in)
+                finally:
+                    os._exit(0)
+        try:
+            os.waitpid(child, 0)
+        except ChildProcessError:
+            pass  # the script told the system to forget about its children
+        os.close(question_out)
+        os.close(answer_in)
+        self.frozen_copy = (question_in, answer_out)
+
+    def _wait_as_frozen_copy(self, question_out, answer_in):
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        # Whoever reads from a pipe of the script waits until every copy of it is closed.
+        nothing = os.open(os.devnull, os.O_RDWR)
+        for standard_file in (0, 1, 2):
+            os.dup2(nothing, standard_file)
+        for name in os.listdir("/dev/fd"):
+            if int(name) > 2 and int(name) not in (question_out, answer_in):
+                try:
+                    os.close(int(name))
+                except OSError:
+                    pass  # the one that listed the folder
+        if not os.read(question_out, 1):
+            return  # let go, or the script was killed
+        gc.disable()
+        # The same places come back many times as one object, so add those up first.
+        bytes_by_place = {}
+        traces = tracemalloc.take_snapshot().traces._traces
+        tracemalloc.stop()
+        for _domain, size, frames, *_ in traces:
+            place = bytes_by_place.get(id(frames))
+            if place is None:
+                bytes_by_place[id(frames)] = [size, frames]
+            else:
+                place[0] += size
+        total = 0
+        bytes_by_line = defaultdict(int)
+        for size, frames in bytes_by_place.values():
+            total += size
+            for filename, line_number in frames:  # innermost call first
+                path = self.paths.lookup(filename)
+                if path is not None:
+                    bytes_by_line[path, line_number] += size
+                    break
+        lines = [[path, number, size] for (path, number), size in bytes_by_line.items()]
+        with open(answer_in, "w") as answer:
+            json.dump({"total": total, "lines": lines}, answer)
 
     def stop(self):
         self.finished.set()
         self.thread.join()
         signal.signal(signal.SIGPROF, signal.SIG_IGN)
-        self._snapshot_if_higher()
+        self._freeze_if_higher()
         _current, peak_bytes = tracemalloc.get_traced_memory()
         if self.highest_seen < peak_bytes * MISSED_PEAK_SHARE:
             self.missed_peak = peak_bytes
         tracemalloc.stop()
-        for trace in self.snapshot.traces:
-            self.total += trace.size
-            for frame in reversed(trace.traceback):  # innermost call first
-                path = self.paths.lookup(frame.filename)
-                if path is not None:
-                    self.cost_by_line[(path, frame.lineno)] += trace.size
-                    break
+        question_in, answer_out = self.frozen_copy
+        os.write(question_in, b"?")
+        os.close(question_in)
+        with open(answer_out) as answer:
+            text = answer.read()
+        if not text:
+            fail("the memory list got lost. Is the computer out of memory?")
+        held = json.loads(text)
+        self.total = float(held["total"])
+        for path, line_number, size in held["lines"]:
+            self.cost_by_line[path, line_number] = float(size)
 
 
 def command_run(arguments):
-    parser = argparse.ArgumentParser(prog="git burn run")
-    parser.add_argument("--mem", action="store_true", help="measure memory, not CPU")
+    with measured_run(arguments) as run:
+        run()
+
+
+@contextlib.contextmanager
+def measured_run(arguments):
+    """Gives a function that runs the script, and measures while it is used."""
+    parser = argparse.ArgumentParser(
+        prog="git burn", usage="git burn [options] program ...",
+        description="Runs your program and lists the lines that cost the most. Options go before "
+                    "the program; anything after it is passed to it.")
+    parser.add_argument("--mem", action="store_true",
+                        help="memory held at the peak, instead of CPU time (Python only, slower)")
+    add_price_options(parser)
     parser.add_argument("-m", dest="module", action="store_true", help="run a module")
     # Set by --commits: the user's own checkout, which this run must not load code from.
     parser.add_argument("--copy-of", help=argparse.SUPPRESS)
@@ -752,19 +852,26 @@ def command_run(arguments):
     parser.add_argument("target")
     parser.add_argument("target_arguments", nargs=argparse.REMAINDER)
     options = parser.parse_args(arguments)
-    if not options.python_chosen:
-        python = choose_python(options)
-        if python is not None and python != sys.executable:
-            os.execv(python, [python, os.path.realpath(__file__), *run_arguments(options)])
+    if options.mem and (options.dollars or options.machine):
+        parser.error("dollars come from CPU time, so they do not work with --mem")
+    python = None if options.python_chosen else choose_python(options)
+    if options.mem and __name__ == "__main__":
+        python = python or sys.executable
+        os.execv(python, [python, "-c", MEMORY_LAUNCHER, os.path.realpath(__file__),
+                          *run_arguments(options)])
+    if python is not None and python != sys.executable:
+        os.execv(python, [python, os.path.realpath(__file__), *run_arguments(options)])
 
     paths = RepoPaths(repo_root())
+    # Before the script runs, so that a typing mistake shows right away.
+    machine = choose_machine(paths.root, options) if options.dollars or options.machine else None
     kind = "mem" if options.mem else "cpu"
     # Looked up before the script runs, in case it changes the current folder.
     destination = profile_path(kind)
     history_path = profile_path("history")
     language = language_of(options.target)
     if language != "python" and not options.module:
-        run_other_language(language, options, paths, destination, history_path)
+        run_other_language(language, options, paths, destination, history_path, machine)
     meter = MemoryMeter(paths) if options.mem else CpuMeter(paths)
 
     script_path = None
@@ -790,9 +897,10 @@ def command_run(arguments):
     meter.start()
     try:
         if options.module:
-            runpy.run_module(options.target, run_name="__main__", alter_sys=True)
+            yield functools.partial(
+                runpy.run_module, options.target, run_name="__main__", alter_sys=True)
         else:
-            runpy.run_path(script, run_name="__main__")
+            yield functools.partial(runpy.run_path, script, run_name="__main__")
         succeeded = True
     except SystemExit as exit_request:
         succeeded = exit_request.code in (None, 0)
@@ -810,7 +918,7 @@ def command_run(arguments):
                     if path != script_path}
                 script_path = None
             save_profile(meter, paths.root, destination, history_path, kind, version, script_path,
-                         options.scratch)
+                         options, machine)
 
 
 def run_arguments(options):
@@ -818,8 +926,16 @@ def run_arguments(options):
     arguments = ["run", "--python-chosen"]
     if options.mem:
         arguments.append("--mem")
+    if options.dollars:
+        arguments.append("--dollars")
+    if options.machine:
+        arguments += ["--machine", options.machine]
     if options.scratch:
         arguments += ["--scratch", options.scratch]
+    if options.copy_of:
+        arguments += ["--copy-of", options.copy_of]
+    if options.hide_script:
+        arguments.append("--hide-script")
     if options.module:
         arguments.append("-m")
     return [*arguments, options.target, *options.target_arguments]
@@ -829,7 +945,7 @@ def choose_python(options):
     """Finds the Python that has the project's packages. Returns None for other languages.
 
     git burn may be installed with a Python of its own, which does not have them. Also takes the
-    word `python` off the command, as in `git burn run python app.py`.
+    word `python` off the command, as in `git burn python app.py`.
     """
     named_python = None
     if re.fullmatch(r"python[\d.]*", os.path.basename(options.target)):
@@ -895,7 +1011,7 @@ UNSUPPORTED_RUNNERS = {
 def language_of(target):
     if target in UNSUPPORTED_RUNNERS and not os.path.exists(target):
         fail(f"cannot measure `{target}`. Give the file it runs instead, such as: "
-             "git burn run app.ts")
+             "git burn app.ts")
     if target == "node" or target.endswith(JAVASCRIPT_ENDINGS):
         return "node"
     if target == "go" or target.endswith(".go"):
@@ -904,7 +1020,7 @@ def language_of(target):
         return "rust"
     if os.path.isdir(target):
         if os.path.isfile(os.path.join(target, "Cargo.toml")):
-            fail("for Rust, type what you would normally run, such as: git burn run cargo run")
+            fail("for Rust, type what you would normally run, such as: git burn cargo run")
         if any(name.endswith(".go") for name in os.listdir(target)):
             return "go"
     return "python"
@@ -962,7 +1078,7 @@ class ProfileReader:
                 return  # without a line number it stays unassigned, instead of blaming a caller
 
 
-def run_other_language(language, options, paths, destination, history_path):
+def run_other_language(language, options, paths, destination, history_path, machine):
     if options.mem:
         fail("--mem only works with Python for now")
     if options.module:
@@ -997,7 +1113,7 @@ def run_other_language(language, options, paths, destination, history_path):
     reader.total = max(reader.total, sum(reader.cost_by_line.values()))
     reader.is_rough = language == "go" and reader.total < SHORT_GO_RUN
     save_profile(reader, paths.root, destination, history_path, "cpu", version, script_path,
-                 options.scratch)
+                 options, machine)
     sys.exit(exit_code)
 
 
@@ -1530,7 +1646,7 @@ def measure_go(target, arguments, reader, folder):
         environment = {**os.environ, "GIT_BURN_PROFILE": profile}
         exit_code, cpu_seconds = run_program([program, *program_arguments], environment)
     else:
-        fail("for Go, use `go run` or `go test`, such as: git burn run go run .")
+        fail("for Go, use `go run` or `go test`, such as: git burn go run .")
 
     if not os.path.isfile(profile) or os.path.getsize(profile) == 0:
         if exit_code != 0:
@@ -1577,7 +1693,7 @@ def split_go_run(arguments):
         end += 1
     end = max(end, index + 1)
     if index >= len(arguments):
-        fail("which Go program? For the current folder: git burn run go run .")
+        fail("which Go program? For the current folder: git burn go run .")
     return arguments[:index], arguments[index:end], arguments[end:]
 
 
@@ -2055,7 +2171,7 @@ def measure_rust(_target, arguments, reader, folder):
     if arguments and arguments[0].startswith("+"):
         toolchain, arguments = arguments[:1], arguments[1:]
     if not arguments or arguments[0] not in ("run", "r"):
-        fail("for Rust, use `cargo run`, such as: git burn run cargo run --release")
+        fail("for Rust, use `cargo run`, such as: git burn cargo run --release")
     split = arguments.index("--") if "--" in arguments else len(arguments)
     flags, program_arguments = arguments[1:split], arguments[split + 1:]
 
@@ -2248,7 +2364,8 @@ def refuse_code_from(checkout):
                  "(often caused by `pip install -e` or PYTHONPATH)")
 
 
-def save_profile(meter, root, destination, history_path, kind, version, script_path, scratch=None):
+def save_profile(meter, root, destination, history_path, kind, version, script_path, options,
+                 machine):
     files = {}
     if script_path is not None:
         # Listed even if it was too quick to sample, so its cost shows as 0, not missing.
@@ -2266,13 +2383,48 @@ def save_profile(meter, root, destination, history_path, kind, version, script_p
     version["missed_peak"] = meter.missed_peak
     save_to_history(history_path, kind, version, meter.total, files, root)
     result = summarize(meter, root, files)
-    if scratch:
+    if machine is not None:
+        result["dollars_per_second"] = dollars_per_cpu_second(machine) * machine["runs"]
+        result["price_note"] = price_note(machine)
+    if not options.copy_of:
+        add_owners(root, result["lines"][:LINES_AFTER_RUN])
+    if options.scratch:
         # Tells --commits that this very run was measured, and not some earlier one.
-        write_json(os.path.join(scratch, RESULT_FILE), result)
-    measured = format_cost(meter.total, meter.unit) + missed_peak_note(meter.missed_peak)
-    print(f"\ngit burn: measured {measured} across {len(files)} file(s)", file=sys.stderr)
-    if not scratch:
-        print("\n".join(line_report(result, LINES_AFTER_RUN)), file=sys.stderr)
+        write_json(os.path.join(options.scratch, RESULT_FILE), result)
+        return
+    use_color = wants_color(sys.stderr)
+    print("\n" + "\n".join(run_report(result, LINES_AFTER_RUN, use_color)), file=sys.stderr)
+
+
+def add_owners(root, lines):
+    """Adds who last changed each line, and in which commit."""
+    numbers_by_path = defaultdict(list)
+    for line in lines:
+        numbers_by_path[line["path"]].append(line["line"])
+    for path, numbers in numbers_by_path.items():
+        owners = blame(root, path, numbers=numbers)
+        for line in lines:
+            if line["path"] == path:
+                commit, author = owners.get(line["line"], ("-" * 7, "untracked"))
+                line["owner"] = f"{commit} {printable(author[:16])}"
+
+
+def run_report(result, limit, use_color=False):
+    """What a run cost in total, and its most expensive lines."""
+    total = format_cost(result["total"], result["unit"]) + missed_peak_note(result["missed_peak"])
+    if "dollars_per_second" in result:
+        dollars = format_dollars(result["total"] * result["dollars_per_second"])
+        heading = f"git burn: {dollars}, from {total} of CPU time a run"
+    elif result["unit"] == "bytes":
+        heading = f"git burn: {total} held at the peak"
+    else:
+        heading = f"git burn: {total} of CPU time"
+    rows = [heading, *line_report(result, limit, use_color)]
+    if result["unit"] == "seconds" and result["total"] < SHORT_RUN and not result["is_rough"]:
+        rows.append("  This was a short run, so small lines are uncertain. Give it more work.")
+    if "price_note" in result:
+        rows += ["", result["price_note"]]
+    return rows
 
 
 def summarize(meter, root, files):
@@ -2290,22 +2442,32 @@ def summarize(meter, root, files):
             "placed": sum(line["cost"] for line in lines), "lines": lines[:MOST_LINES_REPORTED]}
 
 
-def line_report(result, limit):
+def line_report(result, limit, use_color=False):
     """The most expensive lines, as rows of text."""
     total = max(result["total"], 1e-9)
+    rate, unit = result.get("dollars_per_second", 1.0), result["unit"]
+    colors = "mem" if unit == "bytes" else "cpu"
+    if "dollars_per_second" in result:
+        unit = colors = "dollars"
+    highest = max([line["cost"] for line in result["lines"]], default=0)
     rows = []
     for line in result["lines"][:limit]:
         if line["cost"] < 0.005 * total:
             break
         place = f"{printable(line['path'])}:{line['line']}"
-        cost = format_cost(line["cost"], result["unit"])
-        rows.append((cost, f"{line['cost'] / total:.0%}", place, printable(line["code"])[:100]))
-    widths = [max((len(row[column]) for row in rows), default=0) for column in range(3)]
-    texts = [f"  {cost:>{widths[0]}}  {share:>{widths[1]}}  {place:<{widths[2]}}  {code}"
-             for cost, share, place, code in rows]
+        rows.append((line["cost"], format_cost(line["cost"] * rate, unit),
+                     f"{line['cost'] / total:.0%}", line.get("owner", ""), place,
+                     printable(line["code"])[:100]))
+    widths = [max((text_width(row[column]) for row in rows), default=0) for column in range(1, 5)]
+    texts = []
+    for cost, cost_text, share, owner, place, code in rows:
+        heat = paint(f" {cost_text:>{widths[0]}}  {share:>{widths[1]}} ", cost / max(highest, 1e-9),
+                     colors, use_color)
+        who = fit(owner, widths[2]) + "  " if widths[2] else ""
+        texts.append(f" {heat} {who}{place:<{widths[3]}}  {code}")
     elsewhere = result["total"] - result["placed"]
     if elsewhere > 0.05 * total:
-        texts.append(f"  {format_cost(elsewhere, result['unit']):>{widths[0]}}  "
+        texts.append(f"  {format_cost(elsewhere * rate, unit):>{widths[0]}}  "
                      f"{elsewhere / total:>{widths[1]}.0%}  not on a line of your files, such as "
                      "starting up or clearing memory")
     if result.get("is_rough"):
@@ -2343,15 +2505,6 @@ def save_to_history(history_path, kind, version, total, files, root):
     newest_versions = newest_versions[:VERSIONS_KEPT]
     kept = [entry for entry in kept if (entry["commit"], entry["dirty"]) in newest_versions]
     write_json(history_path, kept)
-
-
-def load_profile(kind):
-    path = profile_path(kind)
-    if not os.path.isfile(path):
-        flag = "--mem " if kind == "mem" else ""
-        fail(f"nothing measured yet. Run: git burn run {flag}your_script.py")
-    with open(path) as source:
-        return json.load(source)
 
 
 def format_cost(cost, unit):
@@ -2486,10 +2639,8 @@ def choose_machine(root, options):
     if git_setting(root, ELECTRICITY_SETTING):
         electricity = positive_number(git_setting(root, ELECTRICITY_SETTING),
                                       f"the git setting {ELECTRICITY_SETTING}")
-    runs = options.runs
-    if runs is None:
-        runs = git_setting(root, RUNS_SETTING) or RUNS_PRICED_BY_DEFAULT
-    runs = positive_number(runs, "the number of runs")
+    runs = positive_number(git_setting(root, RUNS_SETTING) or RUNS_PRICED_BY_DEFAULT,
+                           f"the git setting {RUNS_SETTING}")
     groups = machine_groups(electricity)
     machines = machines_by_key(groups)
     provider, computer = this_computer()
@@ -2570,9 +2721,10 @@ def command_machines(arguments):
           "(Google: Iowa).\nMacs and PCs: their electricity at full load.")
 
 
-def blame(root, path, commit=None):
+def blame(root, path, commit=None, numbers=()):
     """Returns {line number: (short commit, author)} for the file on disk, or at a commit."""
     revision = [commit] if commit else []
+    revision += [f"-L{number},{number}" for number in numbers]  # all lines, if none are named
     output = git("-C", root, "blame", "--line-porcelain", *revision, "--", path, check=False)
     owners = {}
     commit = author = ""
@@ -2595,132 +2747,11 @@ def blame(root, path, commit=None):
     return owners
 
 
-def view_options(program, arguments, takes_file):
-    parser = argparse.ArgumentParser(prog=program)
-    if takes_file:
-        parser.add_argument("file")
-        parser.add_argument("--hot", action="store_true", help="only lines that cost something")
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--cpu", action="store_true", help="CPU time (default)")
-    mode.add_argument("--mem", action="store_true", help="memory held at the peak")
-    mode.add_argument("--dollars", action="store_true", help="what the CPU time costs")
-    add_price_options(parser)
-    options = parser.parse_args(arguments)
-    check_price_options(parser, options)
-    if options.bill is not None or options.machine or options.runs is not None:
-        if options.mem or options.cpu:
-            parser.error("--machine, --runs and --bill only work with --dollars")
-        options.dollars = True
-    return options
-
-
 def add_price_options(parser):
-    parser.add_argument("--machine", help="price it on this machine, such as m7i.large "
-                                          "(default: this computer; see: git burn machines)")
-    parser.add_argument("--runs", type=float,
-                        help=f"price this many runs (default {RUNS_PRICED_BY_DEFAULT:,})")
-    parser.add_argument("--bill", type=float,
-                        help="split this monthly bill instead of using a machine's price")
-
-
-def check_price_options(parser, options):
-    if options.bill is not None and (options.machine or options.runs is not None):
-        parser.error("use --bill, or --machine and --runs, but not both")
-
-
-def scale_for(root, options, profile):
-    """Returns (multiplier, unit, note) to turn measured cost into what gets shown."""
-    if options.mem:
-        return 1.0, "bytes", ""
-    if options.dollars and options.bill is not None:
-        return options.bill / max(profile["total"], 1e-9), "dollars", ""
-    if options.dollars:
-        machine = choose_machine(root, options)
-        return dollars_per_cpu_second(machine) * machine["runs"], "dollars", price_note(machine)
-    return 1.0, "seconds", ""
-
-
-def heat(text, share, use_color):
-    if not use_color or share < 0.01:
-        return text
-    color = "33"
-    if share >= 0.25:
-        color = "1;31"
-    elif share >= 0.05:
-        color = "31"
-    return f"\033[{color}m{text}\033[0m"
-
-
-def command_show(arguments):
-    options = view_options("git burn", arguments, takes_file=True)
-    root = repo_root()
-    full_path = os.path.realpath(options.file)
-    if not os.path.isfile(full_path):
-        fail(f"no such file: {options.file}")
-    path = os.path.relpath(full_path, root)
-
-    profile = load_profile("mem" if options.mem else "cpu")
-    measured_file = profile["files"].get(path)
-    if measured_file is None:
-        fail(f"{path} did not show up in the last measurement")
-    if measured_file["hash"] != file_hash(full_path):
-        fail(f"{path} changed since it was measured, so line numbers may be wrong. Run it again.")
-
-    scale, unit, note = scale_for(root, options, profile)
-    owners = blame(root, path)
-    use_color = wants_color()
-    file_total = 0.0
-    with open(full_path, encoding="utf-8", errors="replace") as source:
-        code_lines = split_lines(source.read())
-    for line_number, code in enumerate(code_lines, start=1):
-        cost = measured_file["lines"].get(str(line_number), 0.0)
-        file_total += cost
-        share = cost / max(profile["total"], 1e-9)
-        if options.hot and share < 0.001:
-            continue
-        label = ""
-        if share >= 0.001:
-            label = f"{format_cost(cost * scale, unit)} {share:4.0%}"
-        commit, author = owners.get(line_number, ("-" * 7, "untracked"))
-        row_label = heat(f"{label:>16}", share, use_color)
-        row_code = heat(code, share, use_color)
-        print(f"{row_label}  {commit} {printable(author[:12]):<12} {line_number:>4}  {row_code}")
-
-    total_text = format_cost(file_total * scale, unit)
-    everything = format_cost(profile["total"] * scale, unit)
-    period = " a month" if options.bill is not None else ""
-    print(f"\n{path}: {total_text} of {everything}{period}")
-    if note:
-        print(note)
-
-
-def command_top(arguments):
-    options = view_options("git burn top", arguments, takes_file=False)
-    root = repo_root()
-    profile = load_profile("mem" if options.mem else "cpu")
-    scale, unit, note = scale_for(root, options, profile)
-    cost_by_author = defaultdict(float)
-    for path, measured_file in profile["files"].items():
-        full_path = os.path.join(root, path)
-        if not os.path.isfile(full_path) or file_hash(full_path) != measured_file["hash"]:
-            print(f"skipped {path}: changed since it was measured", file=sys.stderr)
-            continue
-        owners = blame(root, path)
-        for line_number, cost in measured_file["lines"].items():
-            _commit, author = owners.get(int(line_number), ("", "untracked"))
-            cost_by_author[author] += cost
-    ranked = sorted(cost_by_author.items(), key=lambda item: item[1], reverse=True)
-    for author, cost in ranked:
-        share = cost / max(profile["total"], 1e-9)
-        bar = "█" * round(share * 30)
-        print(f"{printable(author[:20]):<20} {format_cost(cost * scale, unit):>10} {share:4.0%}  {bar}")
-    unassigned = profile["total"] - sum(cost_by_author.values())
-    unassigned_share = unassigned / max(profile["total"], 1e-9)
-    if unassigned_share >= 0.005:
-        cost_text = format_cost(unassigned * scale, unit)
-        print(f"{'(outside your code)':<20} {cost_text:>10} {unassigned_share:4.0%}")
-    if note:
-        print("\n" + note)
+    parser.add_argument("--dollars", action="store_true",
+                        help=f"what {RUNS_PRICED_BY_DEFAULT:,} runs cost on this computer")
+    parser.add_argument("--machine", help="dollars on this machine, such as m7i.large "
+                                          "(to see them all: git burn machines)")
 
 
 def new_version(entry, code):
@@ -2754,21 +2785,6 @@ def versions_at(root, path, commits, kinds):
     return versions
 
 
-def versions_of(path):
-    """Groups CPU and memory measurements of the same code into one column."""
-    versions = {}
-    for entry in load_history():
-        measured_file = entry["files"].get(path)
-        if measured_file is None:
-            continue
-        key = (entry["commit"], entry["dirty"], measured_file["hash"])
-        if key not in versions:
-            versions[key] = new_version(entry, measured_file["code"])
-        versions[key]["lines"][entry["kind"]] = measured_file["lines"]
-        versions[key]["total"][entry["kind"]] = entry["total"]
-    return list(versions.values())
-
-
 def align_versions(versions):
     """Merges every version into one list of rows. A row holds its line number per version."""
     rows = []
@@ -2800,29 +2816,6 @@ def align_versions(versions):
     return rows
 
 
-def command_map(arguments):
-    parser = argparse.ArgumentParser(prog="git burn map")
-    parser.add_argument("file")
-    add_price_options(parser)
-    parser.add_argument("--last", type=int, default=5, help="versions to show (default 5)")
-    parser.add_argument("-o", "--output", help="where to write the HTML")
-    options = parser.parse_args(arguments)
-    if options.last < 1:
-        parser.error("--last must be at least 1")
-    check_price_options(parser, options)
-    root = repo_root()
-    machine = choose_machine(root, options)
-    path = os.path.relpath(os.path.realpath(options.file), root)
-    versions = versions_of(path)[-options.last:]
-    if not versions:
-        fail(f"{path} has not been measured yet. Run: git burn run your_script.py")
-    output_path = options.output or os.path.basename(path) + ".burn.html"
-    data = map_data(root, path, versions, options, machine)
-    write_map(data, output_path)
-    print_map(data)
-    print(f"\nWrote {output_path}: {len(versions)} version(s) of {path}")
-
-
 def map_data(root, path, versions, options, machine):
     rows = align_versions(versions)
     owners_by_version = [blame(root, path, version["commit"] or None) for version in versions]
@@ -2844,9 +2837,9 @@ def map_data(root, path, versions, options, machine):
     columns = []
     for version in versions:
         columns.append({key: version[key] for key in ("label", "subject", "author", "total")})
-    return {"path": path, "bill": options.bill, "versions": columns, "rows": rows,
+    return {"path": path, "versions": columns, "rows": rows,
             "machine": machine, "pricesReadOn": PRICES_READ_ON,
-            "dollarsAsked": bool(options.machine or options.runs is not None)}
+            "dollarsAsked": bool(options.dollars or options.machine)}
 
 
 def write_map(data, output_path):
@@ -2861,13 +2854,13 @@ def print_map(data):
     kinds = [kind for kind in ("cpu", "mem")
              if any(kind in version["total"] for version in data["versions"])]
     for kind in kinds:
-        print("\n" + "\n".join(terminal_map(data, kind, width, wants_color())))
+        print("\n" + "\n".join(terminal_map(data, kind, width, wants_color(sys.stdout))))
 
 
-def wants_color():
+def wants_color(output):
     if "NO_COLOR" in os.environ:
         return False
-    return sys.stdout.isatty() or "FORCE_COLOR" in os.environ
+    return output.isatty() or "FORCE_COLOR" in os.environ
 
 
 def terminal_map(data, kind, width, use_color):
@@ -2877,12 +2870,7 @@ def terminal_map(data, kind, width, use_color):
     versions = data["versions"][first:]
     unit = "bytes" if kind == "mem" else "seconds"
     rate = 1.0
-    if kind == "cpu" and data["bill"]:
-        # As on the page: the bill belongs to the version before the latest.
-        base_total = data["versions"][max(0, len(data["versions"]) - 2)]["total"].get("cpu")
-        if base_total:
-            rate, unit = data["bill"] / base_total, "dollars"
-    elif kind == "cpu" and data["dollarsAsked"]:
+    if kind == "cpu" and data["dollarsAsked"]:
         rate, unit = dollars_per_cpu_second(data["machine"]) * data["machine"]["runs"], "dollars"
     colors = "dollars" if unit == "dollars" else kind
     totals = [version["total"].get(kind) for version in versions]
@@ -2907,7 +2895,7 @@ def terminal_map(data, kind, width, use_color):
     authors = " ".join(cell(version["author"]) for version in versions)
     title = "Memory" if kind == "mem" else "CPU time"
     if unit == "dollars":
-        title = "Dollars a month" if data["bill"] else "Dollars"
+        title = "Dollars"
     lines = [fit(data["path"], code_width + 6) + " " + labels,
              fit(title, code_width + 6) + " " + dim(authors, use_color)]
     previous = -1
@@ -2948,7 +2936,7 @@ def terminal_map(data, kind, width, use_color):
         notes.append(f"The newest {len(versions)} of {len(data['versions'])} commits.")
     if notes:
         lines.append(dim(" ".join([*notes, "The web page has all of them."]), use_color))
-    if unit == "dollars" and not data["bill"]:
+    if unit == "dollars":
         lines += ["", *[dim(line, use_color) for line in price_note(data["machine"]).splitlines()]]
     return lines
 
@@ -3019,21 +3007,20 @@ def command_commits(arguments):
         description=f"Measures the last COUNT commits (default: {COMMITS_BY_DEFAULT}) and writes a "
                     "heatmap. Options go before the program; anything after it is passed to it. "
                     f"To change the default: git config --global {COMMITS_SETTING} 10")
-    parser.add_argument("--mem", action="store_true", help="also measure memory (much slower)")
+    parser.add_argument("--mem", action="store_true", help="also measure memory (Python only, slower)")
     parser.add_argument("--yes", action="store_true", help="do not ask before running")
     add_price_options(parser)
     parser.add_argument("--file", help="draw this file, and measure the commits that changed it "
                                        "(default: draw the most expensive file)")
     parser.add_argument("--keep-script", action="store_true",
                         help="run today's copy of the script on every commit")
-    parser.add_argument("-o", "--output", help="where to write the HTML")
+    parser.add_argument("--output", help=argparse.SUPPRESS)  # set by the MCP server
     parser.add_argument("-m", dest="module", action="store_true", help="run a module")
     parser.add_argument("target")
     parser.add_argument("target_arguments", nargs=argparse.REMAINDER)
     options = parse_optional_count(parser, arguments)
     if options.count is not None and not 1 <= options.count <= VERSIONS_KEPT:
         parser.error(f"count must be between 1 and {VERSIONS_KEPT}")
-    check_price_options(parser, options)
     python = choose_python(options) or sys.executable
     if options.keep_script and options.module:
         parser.error("--keep-script needs a script file, not -m")
@@ -3051,6 +3038,11 @@ def command_commits(arguments):
             script_path = path_in_repo(root, script)
     if options.keep_script and script_path is None:
         parser.error("--keep-script needs a script file")
+    is_untracked = script_path is not None and not git(
+        "-C", root, "ls-tree", "--name-only", "HEAD", "--", script_path, check=False).strip()
+    if is_untracked and os.path.isfile(script):
+        options.keep_script = True  # such as a new benchmark: no commit has it
+        print(f"{script_path} is not in git yet, so every commit runs today's copy.\n")
     file_to_draw = path_in_repo(root, options.file) if options.file else None
     if options.keep_script and not os.path.isfile(script):
         fail(f"no such script: {script}")
@@ -3081,11 +3073,8 @@ def command_commits(arguments):
             name = f"{rise[1]['commit'][:7]} {printable(rise[1]['subject'][:60])}"
             print(f"\nChecking the biggest rise: {name}", flush=True)
             cpu_only = argparse.Namespace(**{**vars(options), "mem": False})
-            newest_profile = load_profile("cpu")
             before, after, is_real = check_rise(*rise, lambda commit: measure_commit(
                 root, commit, language, python, script, script_path, cpu_only, session))
-            # `git burn app.py` and `top` show the newest commit, not the last one checked.
-            write_json(profile_path("cpu"), newest_profile)
             if is_real:
                 biggest_rise = describe_rise(before, after)
             else:
@@ -3279,7 +3268,7 @@ def confirm_commits(options, root, commits):
         print(f"If a commit looks more expensive, up to {2 * RUNS_TO_CHECK_A_RISE} more runs check "
               "whether it really is.")
     if options.mem:
-        print("Memory runs can be 10 to 50 times slower than normal.")
+        print("Memory runs can be 5 to 50 times slower than normal.")
     if git("-C", root, "status", "--porcelain", "--untracked-files=no").strip():
         print("Your uncommitted edits are not included.")
     if not options.yes:
@@ -3640,9 +3629,9 @@ def command_compare(arguments):
     else:
         print("WARNING: they print different things. Check that the change is still correct.")
     print(f"\nBefore, in {commit[:7]}:")
-    print("\n".join(line_report(middle_run(results["before"]), LINES_AFTER_RUN)))
+    print("\n".join(line_report(middle_run(results["before"]), LINES_AFTER_COMPARE)))
     print("\nNow:")
-    print("\n".join(line_report(middle_run(results["now"]), LINES_AFTER_RUN)))
+    print("\n".join(line_report(middle_run(results["now"]), LINES_AFTER_COMPARE)))
 
 
 def middle_run(results):
@@ -3690,16 +3679,14 @@ TIMEOUT_SCHEMA = {"type": "integer", "minimum": 1, "maximum": 3600, "default": 3
 MCP_TOOLS = [
     {"name": "measure", "title": "Find the most expensive lines",
      "description": "Runs a program as it is now, uncommitted edits included, and lists the lines "
-                    "that use the most CPU time or memory. For Python, JavaScript, TypeScript, Go "
-                    "and Rust.",
+                    "that use the most CPU time or memory, and who wrote them. For Python, "
+                    "JavaScript, TypeScript, Go and Rust.",
      "inputSchema": {
          "type": "object", "required": ["command"], "additionalProperties": False,
          "properties": {
              "command": COMMAND_SCHEMA, "directory": DIRECTORY_SCHEMA,
              "memory": {"type": "boolean", "default": False,
-                        "description": "Measure memory instead. Python only, and much slower."},
-             "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10,
-                       "description": "How many lines to list."},
+                        "description": "Measure memory instead. Python only, and slower."},
              "machine": {"type": "string",
                          "description": "Also estimate dollars on this machine, from official "
                                         "prices. Such as m7i.large, d2s_v5, n2-standard-2, "
@@ -3966,29 +3953,17 @@ class ToolCall:
         return os.getcwd()
 
     def measure(self, directory):
-        memory_flag = ["--mem"] if self.arguments["memory"] else []
-        self.git_burn(["run", *memory_flag, "--scratch", self.folder, *self.arguments["command"]],
+        flags = ["--mem"] if self.arguments["memory"] else []
+        if self.arguments.get("machine"):
+            flags.append(f"--machine={self.arguments['machine']}")
+        self.git_burn(["run", *flags, "--scratch", self.folder, *self.arguments["command"]],
                       directory)
         result_path = os.path.join(self.folder, RESULT_FILE)
         if not os.path.isfile(result_path):
             raise ToolProblem("The program ended before it could be measured.")
         with open(result_path) as source:
             result = json.load(source)
-        total = format_cost(result["total"], result["unit"])
-        what = "held at the peak" if self.arguments["memory"] else "of CPU time"
-        rows = [f"{total} {what}. The most expensive lines:",
-                *line_report(result, self.arguments["limit"])]
-        if not self.arguments["memory"] and result["total"] < 0.3:
-            rows.append("This was a short run, so small lines are uncertain. Give it more work.")
-        if self.arguments.get("machine") and not self.arguments["memory"]:
-            options = argparse.Namespace(machine=self.arguments["machine"], runs=None)
-            try:
-                machine = choose_machine(directory, options)
-            except SystemExit as problem:
-                raise ToolProblem(last_line(str(problem))) from None
-            dollars = result["total"] * dollars_per_cpu_second(machine) * machine["runs"]
-            rows.append(f"The whole run: {format_dollars(dollars)}. {price_note(machine)}")
-        return "\n".join(rows)
+        return "\n".join(run_report(result, LINES_AFTER_RUN))
 
     def compare(self, directory):
         return self.git_burn(
@@ -4007,7 +3982,7 @@ class ToolCall:
         count = [str(self.arguments["commits"])] if "commits" in self.arguments else []
         return self.git_burn(
             ["--commits", *count, "--yes", *keep_flag,
-             "-o", os.path.join(burn_folder, "heatmap.html"), *self.arguments["command"]], directory)
+             "--output", os.path.join(burn_folder, "heatmap.html"), *self.arguments["command"]], directory)
 
     def git_burn(self, arguments, directory):
         """Runs a git burn command and returns what it printed."""
@@ -4184,7 +4159,6 @@ const ELSEWHERE = "Not on a line of this file: other files, starting up, or work
 const byId = (id) => document.getElementById(id);
 const versions = DATA.versions, last = versions.length - 1, base = Math.max(0, last - 1);
 let mode = versions.some((v) => "cpu" in v.total) ? "cpu" : "mem";
-byId("bill").value = DATA.bill ?? "";
 byId("title").textContent = DATA.path;
 
 // Commits often share a subject, such as "Update app.py". Then the id tells them apart.
@@ -4200,7 +4174,7 @@ const BURST_SIZES = /^(t\d|b\d)/i;
 const keyOf = (name) => name.toLowerCase().replaceAll(" ", "-");
 let machine = null;
 for (const provider of [...Object.keys(DATA.machine.groups), OWN, BILL]) add(byId("provider"), "option", "", provider);
-byId("provider").value = DATA.bill ? BILL : DATA.machine.provider;
+byId("provider").value = DATA.machine.provider;
 byId("runs").value = DATA.machine.runs;
 function listMachines() {
   const families = DATA.machine.groups[byId("provider").value] ?? {};
@@ -4585,8 +4559,6 @@ def main():
         print(f"git burn {VERSION}")
     elif arguments[0] == "run":
         command_run(arguments[1:])
-    elif arguments[0] == "top":
-        command_top(arguments[1:])
     elif arguments[0] == "machines":
         command_machines(arguments[1:])
     elif arguments[0] in COMMITS_WORDS:
@@ -4595,12 +4567,10 @@ def main():
         command_compare(arguments[1:])
     elif arguments[0] == "mcp":
         McpServer().serve()
-    elif arguments[0] == "map":
-        command_map(arguments[1:])
     elif "--commits" in arguments or "-commits" in arguments:
         command_commits(move_commits_first(arguments))
     else:
-        command_show(arguments)
+        command_run(arguments)
 
 
 if __name__ == "__main__":

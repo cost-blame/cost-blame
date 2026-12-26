@@ -102,7 +102,6 @@ const ELSEWHERE = "Not on a line of this file: other files, starting up, or work
 const byId = (id) => document.getElementById(id);
 const versions = DATA.versions, last = versions.length - 1, base = Math.max(0, last - 1);
 let mode = versions.some((v) => "cpu" in v.total) ? "cpu" : "mem";
-byId("bill").value = DATA.bill ?? "";
 byId("title").textContent = DATA.path;
 
 // Commits often share a subject, such as "Update app.py". Then the id tells them apart.
@@ -118,7 +117,7 @@ const BURST_SIZES = /^(t\d|b\d)/i;
 const keyOf = (name) => name.toLowerCase().replaceAll(" ", "-");
 let machine = null;
 for (const provider of [...Object.keys(DATA.machine.groups), OWN, BILL]) add(byId("provider"), "option", "", provider);
-byId("provider").value = DATA.bill ? BILL : DATA.machine.provider;
+byId("provider").value = DATA.machine.provider;
 byId("runs").value = DATA.machine.runs;
 function listMachines() {
   const families = DATA.machine.groups[byId("provider").value] ?? {};

@@ -31,9 +31,17 @@ It is one file with no dependencies. It needs git and Python 3.9 or later, on ma
 if your project is in another language. Then, in any repo:
 
 ```sh
+git burn app.py                 # which lines cost the most, and who wrote them?
 git burn --commits 5 app.py     # which of the last 5 commits made it slow?
-git burn run app.py             # which lines are slow right now?
 git burn compare app.py         # did my edit really help?
+```
+
+```console
+$ git burn shop.py
+git burn: 383 ms of CPU time
+  289 ms  76%  469dac4 Chloe  shop.py:20  body = json.dumps(order, indent=2)
+   56 ms  15%  469dac4 Chloe  shop.py:21  signatures.append(hashlib.sha256(body.encode()).hexdigest())
+   20 ms   5%  56bfb46 Ana    shop.py:6   return [{"id": n, "user": n % 4000, "total": n % 97} for n in range(150000)]
 ```
 
 `--commits` draws the heatmap right in your terminal. Long files show only their big nodes there.
@@ -111,7 +119,8 @@ so agents should ask you first.
 Look at the Rust one. The needless copy costs 410 ms, and the lone `}` below it costs another
 228 ms, because that is where Rust frees it again. A list of slow functions does not show you that.
 
-`run` and `compare` take the same commands. Python programs use your project's own `.venv`.
+`git burn` and `git burn compare` take the same commands. Python programs use your project's own
+`.venv`.
 
 Nothing to add to your code. Time spent inside a library counts toward **your line that called it**,
 because that is the line you can change.
@@ -140,29 +149,18 @@ git burn recognizes the computer it runs on, and you can pick another in the dro
 | **PCs** | Electricity, from the chip's base power according to Intel or AMD |
 
 ```sh
-git burn app.py --machine m7i.large --runs 5000000   # five million runs on AWS
-git burn machines                                    # everything it has a price for
-git config --global burn.machine aws-lambda          # always use this one
+git burn --machine m7i.large app.py           # on AWS
+git burn --dollars app.py                     # on this computer
+git burn machines                             # everything it has a price for
+git config --global burn.machine aws-lambda   # always use this one
 ```
 
-The sum is simple: **CPU time × price of one CPU × number of runs** (a million, unless you say
-otherwise). It is an estimate. It treats every machine as if it were as fast as the one that
-measured, and leaves out memory, traffic and idle time. Have a discount? Type in your own price. Or
-type in your monthly bill to split that over the lines.
+The sum is simple: **CPU time × price of one CPU × number of runs** (a million; the web page lets
+you change it). It is an estimate. It treats every machine as if it were as fast as the one that
+measured, and leaves out memory, traffic and idle time. Have a discount? On the web page, type in
+your own price, or your monthly bill to split that over the lines.
 
 Prices are stored in git burn, with the date they were read, so it does not go online for them.
-
-Prefer the terminal? Who wrote the expensive lines, and how much do they add up to?
-
-```console
-$ git burn app.py --hot
-     656 ms  66%  47f9a2a Ben            12          if order["total"] > 60 and order["user"] not in vips:
-     295 ms  29%  469dac4 Chloe          20          body = json.dumps(order, indent=2)
-
-$ git burn top
-Ben                     656 ms  66%  ████████████████████
-Chloe                   295 ms  29%  █████████
-```
 
 ## Is it safe?
 
@@ -197,6 +195,12 @@ So a line that really takes 30% of the time shows as 28% to 32% in most of them.
 samples on macOS. Tight Python loops of very cheap lines are harder: there we have seen misses of
 7 points on Python 3.13 and 17 on 3.9. Run it yourself: `python3 accuracy/check.py`.
 
+We also tried [Scalene](https://github.com/plasma-umass/scalene) 2.4, a good open-source profiler, on
+our Python test programs. Its worst line was off by 9 to 29 points, and git burn's by 2 to 8, in less
+time. These are our own programs, so see for yourself on yours. For memory, Scalene is much faster
+(2 seconds where git burn needs 12), but it adds up all that a line ever asked for, and git burn shows
+what was still held at the peak.
+
 Time that cannot be tied to a line is never spread over the others. It is shown as "Elsewhere".
 
 It measures CPU time, so waiting for a network, a database or a timer does not count. Each commit
@@ -216,6 +220,7 @@ No AI and no guessing: it uses real timers.
 |---|---|
 | **Python** | Checks which line is running 200 times a second, then times the lines around it for a moment to see which one is slow |
 | **TypeScript, JavaScript** | Reads the detailed log of V8, the engine inside Node, including functions it merged together |
+| **Python memory** | Uses Python's own memory tracer, and keeps a frozen copy of the program at its highest point |
 | **Go** | Uses Go's own profiler, which it switches on without changing your files |
 | **Rust** | Builds with `--release`, then samples every thread that used the CPU, 1000 times a second |
 
@@ -224,18 +229,15 @@ Lines are matched between commits by comparing the text, and `git blame` says wh
 ## More options
 
 ```sh
-git config --global burn.commits 10               # look at 10 commits instead of 3 every time
+git burn --mem app.py                             # memory at the peak, slower (Python)
+git burn --machine m7i.large app.py               # dollars; also works with --commits
 git burn --commits --file shop/orders.py app.py   # follow one file: only commits that changed it
-git burn --commits --keep-script bench.py         # run today's bench.py on every commit
-git burn --commits --machine d2s_v5 app.py        # dollars on an Azure machine
-git burn --commits --bill 400 app.py              # or split a $400 monthly bill
-git config --global burn.electricity 0.30         # dollars per kWh, for Macs and PCs
-git burn --commits --mem app.py                   # memory too, much slower (Python)
-git burn map app.py                               # heatmap of what was measured before
 ```
 
+Two settings save typing: `git config --global burn.commits 10` and `burn.machine m7i.large`.
+
 Options go before your program. Anything after it is passed on. No good program to run? Write a
-small benchmark and use `--keep-script`; it does not need to be committed.
+small benchmark. While it is not in git yet, `--commits` runs today's copy of it on every commit.
 
 <details>
 <summary><b>A commit was skipped. Why?</b></summary>
@@ -262,7 +264,7 @@ The reason is printed next to it. The usual ones:
   program ends with `log.Fatal`, a panic or Ctrl-C, or makes a CPU profile itself.
 - Rust programs linked statically cannot be measured. Very short threads are partly "Elsewhere".
   On Linux, a read with a timeout can now and then fail with "Interrupted" while it is measured.
-  `git burn run` keeps its build in `.git/burn/cargo-target`, which you can delete at any time.
+  `git burn` keeps its build in `.git/burn/cargo-target`, which you can delete at any time.
 - In Node, a function too large for V8 to optimize can be billed to the line that calls it.
 - A single slow Python operation that runs only once, such as adding two huge lists, can be billed
   to a line just after it.
