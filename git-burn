@@ -55,9 +55,9 @@ MOST_LINES_REPORTED = 50
 SECONDS_TO_STOP = 3
 SECONDS_TO_CLEAN_UP = 20
 SECONDS_BETWEEN_REPORTS = 3
-FEWEST_RUNS_TO_COMPARE = 3
+FEWEST_RUNS_TO_COMPARE = 5  # with 3, two equal programs look different 1 time in 10
 SMALLEST_REAL_CHANGE = 0.03
-RUNS_TO_CHECK_A_RISE = 3
+RUNS_TO_CHECK_A_RISE = 4
 SHORT_GO_RUN = 0.5  # seconds: fewer than 50 samples
 SKIPPED_FOLDERS = {"site-packages", "dist-packages", ".venv", "venv", "node_modules", "vendor", ".git"}
 
@@ -2480,20 +2480,27 @@ def find_biggest_rise(commits):
 def check_rise(before, after, measure_again):
     """Runs both commits again, taking turns, because one slow run is often just a busy computer.
     Keeps the middle run of each. Returns them, and whether the rise is real."""
-    commits = [before["commit"], after["commit"]]
-    entries = {commit: [] for commit in commits}
-    for _ in range(RUNS_TO_CHECK_A_RISE):
-        for commit in commits:
+    old_commit, new_commit = before["commit"], after["commit"]
+    entries = {old_commit: [], new_commit: []}
+    for turn in range(RUNS_TO_CHECK_A_RISE):
+        for commit in in_turn([old_commit, new_commit], turn):
             costs, _ = measure_again(commit)
-            if costs:
-                entries[commit] += cpu_entries([commit])
-    old, new = entries[commits[0]], entries[commits[1]]
-    if len(old) < RUNS_TO_CHECK_A_RISE or len(new) < RUNS_TO_CHECK_A_RISE:
-        return before, after, False
-    keep_entry(middle_run(old))
-    keep_entry(middle_run(new))
-    is_real = comparison_verdict(old, new).startswith("MORE EXPENSIVE")
-    return middle_run(old), middle_run(new), is_real
+            if not costs:
+                return before, after, False
+            entries[commit] += cpu_entries([commit])
+        cheapest_new = min(entry["total"] for entry in entries[new_commit])
+        if cheapest_new <= max(entry["total"] for entry in entries[old_commit]):
+            break  # more runs cannot confirm it any more
+    before, after = middle_run(entries[old_commit]), middle_run(entries[new_commit])
+    keep_entry(before)
+    keep_entry(after)
+    verdict = comparison_verdict(entries[old_commit], entries[new_commit])
+    return before, after, verdict.startswith("MORE EXPENSIVE")
+
+
+def in_turn(pair, turn):
+    """Swaps who goes first, so that a computer that warms up is not unfair to one of them."""
+    return pair if turn % 2 == 0 else pair[::-1]
 
 
 def keep_entry(kept):
@@ -2909,7 +2916,8 @@ def command_compare(arguments):
             "now": ([*run, *module_flag, options.target, *options.target_arguments], os.getcwd())}
         for turn in range(options.runs):
             print(f"[{turn + 1}/{options.runs}]", end=" ", flush=True)
-            for name, (command, run_folder) in plans.items():
+            for name in in_turn(["before", "now"], turn):
+                command, run_folder = plans[name]
                 printed_path = os.path.join(session, "printed.txt")
                 result, problem = run_and_measure(command, run_folder, session, printed_path)
                 if problem is not None:
@@ -3007,7 +3015,7 @@ MCP_TOOLS = [
              "command": COMMAND_SCHEMA, "directory": DIRECTORY_SCHEMA,
              "commit": {"type": "string", "default": "HEAD",
                         "description": "The commit to compare with."},
-             "runs": {"type": "integer", "minimum": 3, "maximum": 50, "default": 5,
+             "runs": {"type": "integer", "minimum": FEWEST_RUNS_TO_COMPARE, "maximum": 50, "default": 5,
                       "description": "Runs of each version. More runs can tell smaller differences."},
              "timeout_seconds": TIMEOUT_SCHEMA}}},
     {"name": "history", "title": "Find the commit that made it slow",

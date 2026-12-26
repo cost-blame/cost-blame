@@ -205,7 +205,7 @@ class GitBurnTest(RepoTest):
         result = self.burn("backfill", "2", "--yes", "app.py")
         self.assertIn("No clear rise", result.stdout, result.stderr)
         self.assertNotIn("Biggest rise", result.stdout)
-        self.assertEqual(os.path.getsize(runs), 8)
+        self.assertIn(os.path.getsize(runs), range(4, 11))  # it stops once the two overlap
         with open(os.path.join(self.folder.name, ".git", "burn", "history.json")) as source:
             totals = [entry["total"] for entry in json.load(source)]
         self.assertLess(max(totals), 3 * min(totals))  # the slow run is not in the heatmap
@@ -680,11 +680,11 @@ class SafetyTest(RepoTest):
             return source.read().split()
 
     def without_checks(self, seen, count):
-        """Backfill runs two neighbours three more times if one looked more expensive."""
+        """Backfill runs two neighbours again, swapping turns, if one looked more expensive."""
         first, checks = seen[:count], seen[count:]
         if checks:
-            pairs = [list(pair) * 3 for pair in zip(first, first[1:])]
-            self.assertIn(checks, pairs)
+            turns = [[old, new, new, old] * 2 for old, new in zip(first, first[1:])]
+            self.assertIn(checks, [turn[:len(checks)] for turn in turns])
         return first
 
     def setUp(self):
@@ -817,7 +817,7 @@ FAST_SHOP = SLOW_SHOP.replace("[]", "set()").replace("append", "add")
 
 class CompareTest(RepoTest):
     def compare(self, *arguments):
-        return self.burn("compare", "--yes", "--runs=3", *arguments)
+        return self.burn("compare", "--yes", "--runs=5", *arguments)
 
     def test_a_real_improvement(self):
         self.write("shop.py", SLOW_SHOP)
@@ -958,7 +958,7 @@ class McpTest(RepoTest):
         result = self.call("history", command=["shop.py"], commits=2)
         self.assertIn("mostly shop.py:3", result["content"][0]["text"])
         self.write("shop.py", FAST_SHOP, commit=False)
-        result = self.call("compare", command=["shop.py"], runs=3)
+        result = self.call("compare", command=["shop.py"], runs=5)
         self.assertIn("CHEAPER", result["content"][0]["text"])
         status = self.shell("git", "status", "--porcelain").stdout
         self.assertEqual(status, " M shop.py\n")

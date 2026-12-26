@@ -117,7 +117,7 @@ Chloe                   295 ms  29%  █████████
 
 ## Is it safe?
 
-**It really runs your program**: `backfill` once per commit, plus up to 6 times to check the biggest
+**It really runs your program**: `backfill` once per commit, plus up to 8 times to check the biggest
 rise, and `compare` 10 times. Anything it sends, deletes or charges happens each time. Both show you
 the command and ask first.
 
@@ -152,7 +152,7 @@ Time that cannot be tied to a line is never spread over the others. It is shown 
 It measures CPU time, so waiting for a network, a database or a timer does not count. Each commit
 is measured once, so small differences in the heatmap are noise, and a busy computer adds more. Close
 other programs first. Before backfill names a commit as the biggest rise, it runs that commit and the
-one before it three more times each. For small differences, use `compare`.
+one before it up to four more times each. For small differences, use `compare`.
 
 We also ran it on real projects: [Black](https://github.com/psf/black) (10 commits),
 [ripgrep](https://github.com/BurntSushi/ripgrep) (4), [got](https://github.com/sindresorhus/got) and
