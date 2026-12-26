@@ -3938,7 +3938,10 @@ def agent_setups():
                   ["codex", "plugin", "add", "git-burn@git-burn"]],
         "GitHub Copilot": [["copilot", "plugin", "marketplace", "add", repo],
                            ["copilot", "plugin", "install", "git-burn@git-burn"]],
-        "Gemini": [["gemini", "extensions", "install", repo_address]],
+        # Gemini refuses to install what is already there, so then it is updated.
+        "Gemini": [["gemini", "extensions", "update", "git-burn"]]
+                  if os.path.isdir(os.path.expanduser("~/.gemini/extensions/git-burn"))
+                  else [["gemini", "extensions", "install", repo_address]],
         "VS Code": [["code", "--add-mcp", json.dumps({"name": "git-burn", **server})]]}
     found = {agent: commands for agent, commands in commands_by_agent.items()
              if shutil.which(commands[0][0])}
@@ -3973,7 +3976,7 @@ def command_setup(arguments):
         for agent, commands in found.items():
             # Only the last command counts: adding a marketplace that is already there can fail.
             for command in commands:
-                if options.yes and agent == "Gemini":
+                if options.yes and agent == "Gemini" and command[2] == "install":
                     command = [*command, "--consent"]  # or it asks again
                 print(f"\n> {shlex.join(command)}", flush=True)
                 exit_code = subprocess.run(command, cwd=empty_folder).returncode

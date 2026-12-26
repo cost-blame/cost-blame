@@ -80,7 +80,7 @@ jobs:
           ! grep -c "Added by git burn" "$HOME"/.bashrc "$HOME"/.zshrc "$HOME"/.bash_profile "$HOME"/.profile 2>/dev/null | grep ':[2-9]'
 
   computer:
-    # GitHub's Linux computers run on Azure, so this shows whether a cloud machine is recognized.
+    # GitHub's computers are rented cloud machines, so this shows whether one is recognized.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -90,7 +90,7 @@ jobs:
       - run: |
           head /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/product_name /sys/class/dmi/id/chassis_asset_tag
           python3 -c 'import runpy; print(runpy.run_path("git-burn")["this_computer"]())'
-          python3 git-burn machines azure | grep 'this computer'
+          python3 git-burn machines | grep 'this computer'
 
   plugins:
     # Installs the plugin in both apps, from this repo, and lets Codex start its server.
