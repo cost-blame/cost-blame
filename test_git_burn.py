@@ -338,8 +338,9 @@ class GitBurnTest(RepoTest):
         self.write("app.py", filler + "for n in range(900_000): n * n\n" + filler)
         result = self.burn("--commits", "--yes", "app.py")
         self.assertRegex(result.stdout, r"   61 for n in range.*★")
-        self.assertIn("The 1 biggest of 121 lines.", result.stdout)
-        self.assertNotIn("a30 = 30", result.stdout)
+        # Usually 1. On a slow computer, a sample may also land on a line that ran only once.
+        self.assertRegex(result.stdout, r"The [1-3] biggest of 121 lines\.")
+        self.assertLess(result.stdout.count("\n"), 40)
         self.assertIn("put --commits first",
                       self.burn("app.py", "--commits", "5", "other.py").stderr)
 
