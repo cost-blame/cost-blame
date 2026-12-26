@@ -4,7 +4,7 @@
   git burn app.py                  which lines cost the most, and who wrote them
   git burn --commits 5 app.py      which commit made it slow? draws the heatmap
   git burn compare app.py          did my edit help? compares with the last commit
-  git burn mcp                     lets coding agents use all this (an MCP server)
+  git burn setup                   lets your coding agents use it: Claude, Codex, Cursor and others
 
 Runs your program for real. Also: app.ts, app.js, go run ., go test, cargo run.
 
@@ -12,6 +12,9 @@ Options go before the program:
   --machine m7i.large              dollars on that machine (list them: git burn machines)
   --dollars                        dollars on this computer
   --mem                            memory instead of CPU time (Python only, slower)
+  --json                           the result as JSON, for scripts and agents
+
+Guide, and where to report problems: https://github.com/hemenduroy/git-burn
 """
 import argparse
 import base64
@@ -49,6 +52,7 @@ from collections import defaultdict
 
 VERSION = "0.1.0"
 MCP_SERVER_INFO = {"name": "git-burn", "version": VERSION}
+GITHUB_REPO = "hemenduroy/git-burn"
 SAMPLE_SECONDS = 0.005
 LINE_TIMING_NANOSECONDS = 500_000
 MOST_LINES_TIMED = 2000
@@ -1024,9 +1028,12 @@ def measured_run(arguments):
     parser.add_argument("--python-chosen", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("target")
     parser.add_argument("target_arguments", nargs=argparse.REMAINDER)
+    add_json_option(parser)
     options = parser.parse_args(arguments)
     if options.mem and (options.dollars or options.machine):
         parser.error("dollars come from CPU time, so they do not work with --mem")
+    if options.json:
+        run_for_json(options)
     python = None if options.python_chosen else choose_python(options)
     if options.mem and __name__ == "__main__":
         python = python or sys.executable
@@ -1092,6 +1099,52 @@ def measured_run(arguments):
                 script_path = None
             save_profile(meter, paths.root, destination, history_path, kind, version, script_path,
                          options, machine)
+
+
+def add_json_option(parser):
+    parser.add_argument("--json", action="store_true",
+                        help="print the result as JSON; all other output goes to standard error")
+
+
+def keep_output_for_json():
+    """Returns the real standard output. All else that is printed goes to standard error."""
+    sys.stdout.flush()
+    json_output = os.fdopen(os.dup(1), "w", encoding="utf-8")
+    os.dup2(2, 1)
+    return json_output
+
+
+def run_for_json(options):
+    """Measures in a separate process, so that what the program prints cannot mix with the JSON."""
+    with tempfile.TemporaryDirectory(prefix="git-burn-") as folder:
+        options.scratch = folder
+        arguments = [word for word in run_arguments(options) if word != "--python-chosen"]
+        finished = subprocess.run([sys.executable, os.path.realpath(__file__), *arguments], stdout=2)
+        result_path = os.path.join(folder, RESULT_FILE)
+        if not os.path.isfile(result_path):
+            sys.exit(finished.returncode or "git burn: the program ended before it could be measured")
+        with open(result_path, encoding="utf-8") as source:
+            result = json.load(source)
+    print(json.dumps(result_for_json(result), indent=2))
+    sys.exit(finished.returncode)
+
+
+def result_for_json(result, limit=MOST_LINES_REPORTED):
+    """One measurement, with the names that scripts can count on."""
+    total = max(result["total"], 1e-9)
+    lines = []
+    for line in result["lines"][:limit]:
+        lines.append({"path": line["path"], "line": line["line"], "cost": line["cost"],
+                      "share": round(line["cost"] / total, 4), "code": line["code"],
+                      "commit": line.get("commit"), "author": line.get("author")})
+    answer = {"unit": result["unit"], "total": result["total"],
+              "elsewhere": max(0, result["total"] - result["placed"]), "lines": lines}
+    if "dollars_per_second" in result:
+        answer["dollars"] = result["total"] * result["dollars_per_second"]
+        answer["dollars_note"] = result["price_note"]
+    if "note" in result:
+        answer["note"] = result["note"]
+    return answer
 
 
 def run_arguments(options):
@@ -2582,6 +2635,8 @@ def add_owners(root, lines):
             if line["path"] == path:
                 commit, author = owners.get(line["line"], ("-" * 7, "untracked"))
                 line["owner"] = f"{commit} {printable(author[:16])}"
+                if commit.strip("-"):
+                    line["commit"], line["author"] = commit, author
 
 
 def run_report(result, limit, use_color=False):
@@ -3192,10 +3247,12 @@ def command_commits(arguments):
     parser.add_argument("--keep-script", action="store_true",
                         help="run today's copy of the script on every commit")
     parser.add_argument("--output", help=argparse.SUPPRESS)  # set by the MCP server
+    add_json_option(parser)
     parser.add_argument("-m", dest="module", action="store_true", help="run a module")
     parser.add_argument("target")
     parser.add_argument("target_arguments", nargs=argparse.REMAINDER)
     options = parse_optional_count(parser, arguments)
+    json_output = keep_output_for_json() if options.json else None
     if options.count is not None and not 1 <= options.count <= VERSIONS_KEPT:
         parser.error(f"count must be between 1 and {VERSIONS_KEPT}")
     python = choose_python(options) or sys.executable
@@ -3297,6 +3354,16 @@ def command_commits(arguments):
     print(f"\nWeb page with {len(measured)} commit(s): {output_path}")
     if options.mem and options.note:
         print("\n" + options.note)
+    if options.json:
+        commits_measured = [
+            {"commit": entry["commit"], "subject": entry["subject"], "author": entry["author"],
+             "total": entry["total"]} for entry in cpu_entries(measured)]
+        confirmed = None
+        if rise is not None and is_real:
+            confirmed = {"commit": after["commit"], "added": after["total"] - before["total"],
+                         "description": biggest_rise}
+        print(json.dumps({"unit": "seconds", "commits": commits_measured, "biggest_rise": confirmed,
+                          "page": output_path}, indent=2), file=json_output, flush=True)
 
 
 def cpu_entries(commits):
@@ -3727,9 +3794,11 @@ def command_compare(arguments):
     parser.add_argument("--runs", type=int, default=5, help="runs of each version (default: 5)")
     parser.add_argument("--yes", action="store_true", help="do not ask before running")
     parser.add_argument("-m", dest="module", action="store_true", help="run a module")
+    add_json_option(parser)
     parser.add_argument("target")
     parser.add_argument("target_arguments", nargs=argparse.REMAINDER)
     options = parser.parse_args(arguments)
+    json_output = keep_output_for_json() if options.json else None
     if not FEWEST_RUNS_TO_COMPARE <= options.runs <= 50:
         parser.error(f"--runs must be between {FEWEST_RUNS_TO_COMPARE} and 50")
     python = choose_python(options) or sys.executable
@@ -3803,33 +3872,138 @@ def command_compare(arguments):
     if is_new_script:
         print(f"{script_path} is not in {commit[:7]}, so both used today's copy.")
     if len(printed["before"]) > 1 or len(printed["now"]) > 1:
+        same_output = None
         print("What it prints differs from run to run, so it cannot tell whether that changed.")
     elif printed["before"] == printed["now"]:
+        same_output = True
         print("Both print exactly the same.")
     else:
+        same_output = False
         print("WARNING: they print different things. Check that the change is still correct.")
     print(f"\nBefore, in {commit[:7]}:")
     print("\n".join(line_report(middle_run(results["before"]), LINES_AFTER_COMPARE)))
     print("\nNow:")
     print("\n".join(line_report(middle_run(results["now"]), LINES_AFTER_COMPARE)))
+    if options.json:
+        before, now = middle_run(results["before"]), middle_run(results["now"])
+        print(json.dumps({
+            "verdict": compare_runs(results["before"], results["now"]),
+            "change": round(now["total"] / max(before["total"], 1e-9) - 1, 4),
+            "same_output": same_output, "compared_with": commit, "runs": options.runs,
+            "before": result_for_json(before, LINES_AFTER_RUN),
+            "now": result_for_json(now, LINES_AFTER_RUN)}, indent=2), file=json_output, flush=True)
 
 
 def middle_run(results):
     return sorted(results, key=lambda result: result["total"])[len(results) // 2]
 
 
-def comparison_verdict(before, now):
+def compare_runs(before, now):
     """Only claims a difference if every run of one version beat every run of the other."""
     old_totals = [result["total"] for result in before]
     new_totals = [result["total"] for result in now]
     old, new = middle_run(before)["total"], middle_run(now)["total"]
-    change = f"{format_cost(old, 'seconds')} -> {format_cost(new, 'seconds')} of CPU time"
     is_big = abs(new - old) >= SMALLEST_REAL_CHANGE * old
     if max(new_totals) < min(old_totals) and is_big:
-        return f"CHEAPER: {1 - new / old:.0%} less, {change}. True in every one of the runs."
+        return "cheaper"
     if min(new_totals) > max(old_totals) and is_big:
-        return f"MORE EXPENSIVE: {new / max(old, 1e-9) - 1:.0%} more, {change}. True in every one of the runs."
+        return "more expensive"
+    return "no clear difference"
+
+
+def comparison_verdict(before, now):
+    old, new = middle_run(before)["total"], middle_run(now)["total"]
+    change = f"{format_cost(old, 'seconds')} -> {format_cost(new, 'seconds')} of CPU time"
+    verdict = compare_runs(before, now)
+    if verdict == "cheaper":
+        return f"CHEAPER: {1 - new / old:.0%} less, {change}. True in every one of the runs."
+    if verdict == "more expensive":
+        return (f"MORE EXPENSIVE: {new / max(old, 1e-9) - 1:.0%} more, {change}. True in every one of "
+                "the runs.")
     return f"NO CLEAR DIFFERENCE: {change}, but the runs overlap or are under 3% apart."
+
+
+def agent_setups():
+    """The coding agents on this computer, and how each of them adds a plugin."""
+    git_burn = shutil.which("git-burn") or os.path.realpath(__file__)
+    server = {"command": git_burn, "args": ["mcp"]}
+    repo = os.environ.get("GIT_BURN_REPO", GITHUB_REPO)
+    repo_address = repo if os.path.isdir(repo) else f"https://github.com/{repo}"
+    commands_by_agent = {
+        "Claude": [["claude", "plugin", "marketplace", "add", repo],
+                   ["claude", "plugin", "install", "git-burn@git-burn"]],
+        "Codex": [["codex", "plugin", "marketplace", "add", repo],
+                  ["codex", "plugin", "add", "git-burn@git-burn"]],
+        "GitHub Copilot": [["copilot", "plugin", "install", repo]],
+        "Gemini": [["gemini", "extensions", "install", repo_address]],
+        "VS Code": [["code", "--add-mcp", json.dumps({"name": "git-burn", **server})]]}
+    found = {agent: commands for agent, commands in commands_by_agent.items()
+             if shutil.which(commands[0][0])}
+    cursor_folder = os.path.expanduser("~/.cursor")
+    cursor_settings = os.path.join(cursor_folder, "mcp.json") if os.path.isdir(cursor_folder) else None
+    return found, cursor_settings, server
+
+
+def command_setup(arguments):
+    parser = argparse.ArgumentParser(
+        prog="git burn setup",
+        description="Adds git burn to the coding agents on this computer: Claude, Codex, GitHub "
+                    "Copilot, Gemini, VS Code and Cursor.")
+    parser.add_argument("--yes", action="store_true", help="do not ask first")
+    options = parser.parse_args(arguments)
+    found, cursor_settings, server = agent_setups()
+    if not found and cursor_settings is None:
+        fail(f"found no coding agent here. For others, see https://github.com/{GITHUB_REPO}#agents")
+    print("This adds git burn to the coding agents on this computer:\n")
+    for agent, commands in found.items():
+        for command in commands:
+            print(f"  {agent}: {shlex.join(command)}")
+    if cursor_settings is not None:
+        print(f"  Cursor: adds it to {cursor_settings}")
+    print(flush=True)
+    if not options.yes:
+        ask_to_continue()
+
+    problems = {}
+    for agent, commands in found.items():
+        # Only the last command counts: adding a marketplace that is already there can fail.
+        for command in commands:
+            if options.yes and agent == "Gemini":
+                command = [*command, "--consent"]  # or it asks again
+            print(f"\n> {shlex.join(command)}", flush=True)
+            exit_code = subprocess.run(command).returncode
+        problems[agent] = f"exit code {exit_code}, see above" if exit_code else None
+    if cursor_settings is not None:
+        problems["Cursor"] = add_to_cursor(cursor_settings, server)
+    print()
+    for agent, problem in problems.items():
+        print(f"{agent}: {'did not work: ' + problem if problem else 'ready'}")
+    if None in problems.values():
+        print('\nStart a new chat there, and ask: "Find the slowest line of app.py and make it cheaper."')
+    if any(problems.values()):
+        sys.exit(1)
+
+
+def add_to_cursor(settings_path, server):
+    """Adds one server and keeps everything else. Returns what went wrong, or None."""
+    settings = {}
+    if os.path.exists(settings_path):
+        try:
+            with open(settings_path, encoding="utf-8") as source:
+                settings = json.load(source)
+            settings.setdefault("mcpServers", {})["git-burn"] = server
+        except (OSError, ValueError, AttributeError, TypeError):
+            return f"{settings_path} could not be read, so it was not changed"
+    settings.setdefault("mcpServers", {})["git-burn"] = server
+    settings_path = os.path.realpath(settings_path)
+    descriptor, new_path = tempfile.mkstemp(dir=os.path.dirname(settings_path))  # only for this user
+    with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+        json.dump(settings, output, indent=2)
+        output.write("\n")
+    if os.path.exists(settings_path):
+        shutil.copymode(settings_path, new_path)
+    os.replace(new_path, settings_path)
+    return None
 
 
 MCP_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
@@ -4745,6 +4919,8 @@ def main():
         command_commits(arguments[1:])
     elif arguments[0] == "compare":
         command_compare(arguments[1:])
+    elif arguments[0] == "setup":
+        command_setup(arguments[1:])
     elif arguments[0] == "mcp":
         McpServer().serve()
     elif "--commits" in arguments or "-commits" in arguments:

@@ -1107,6 +1107,115 @@ class CompareTest(RepoTest):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+class ScriptsAndAgentsTest(RepoTest):
+    """What other programs build on: JSON, the pull-request check and the setup of coding agents."""
+
+    def test_json_has_nothing_else_on_standard_output(self):
+        self.write("shop.py", "print('noise')\n" + SLOW_SHOP)
+        result = self.burn("--json", "shop.py")
+        measured = json.loads(result.stdout)
+        self.assertIn("noise", result.stderr)
+        self.assertEqual(measured["unit"], "seconds")
+        costliest = measured["lines"][0]
+        self.assertEqual((costliest["path"], costliest["author"]), ("shop.py", "Ana"))
+        self.assertGreater(costliest["share"], 0.5)
+        self.write("shop.py", "print('noise')\n" + FAST_SHOP)
+        compared = json.loads(self.burn(
+            "compare", "--json", "--yes", "--with", "HEAD~1", "shop.py").stdout)
+        self.assertEqual((compared["verdict"], compared["same_output"]), ("cheaper", True))
+        self.assertLess(compared["change"], -0.3)
+        past = json.loads(self.burn("--commits", "2", "--json", "--yes", "shop.py").stdout)
+        self.assertEqual(len(past["commits"]), 2)
+        self.assertTrue(os.path.isfile(past["page"]))
+
+    def test_json_when_the_program_fails(self):
+        self.write("bad.py", "raise SystemExit(3)\n")
+        self.assertEqual(self.burn("--json", "bad.py").returncode, 3)
+        result = self.burn("--json", "nothing.py")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("no such script", result.stderr)
+
+    def check_pull_request(self, **settings):
+        summary = os.path.join(self.folder.name, ".git", "summary.md")
+        checker = os.path.join(os.path.dirname(TOOL), "tools", "check_pull_request.py")
+        result = subprocess.run(
+            [sys.executable, checker], cwd=self.folder.name, capture_output=True, text=True,
+            env={**os.environ, "GITHUB_STEP_SUMMARY": summary, "GIT_BURN_RUN": "python shop.py",
+                 **settings})
+        with open(summary, encoding="utf-8") as source:
+            return result, source.read()
+
+    def test_the_pull_request_check(self):
+        self.write("shop.py", FAST_SHOP)
+        self.write("shop.py", SLOW_SHOP)
+        result, summary = self.check_pull_request()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stdout, r"::warning file=shop.py,line=\d+,title=")
+        self.assertIn("More expensive to run", summary)
+        result, _ = self.check_pull_request(GIT_BURN_FAIL="true")
+        self.assertEqual(result.returncode, 1)
+        self.write("shop.py", FAST_SHOP)
+        result, summary = self.check_pull_request(GIT_BURN_FAIL="true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Cheaper to run", summary)
+
+    def test_setup_adds_it_to_the_agents_that_are_there(self):
+        home = os.path.join(self.folder.name, "home")
+        programs = os.path.join(home, "programs")
+        os.makedirs(programs)
+        os.makedirs(os.path.join(home, ".cursor"))
+        log = os.path.join(home, "log.txt")
+        for name, exit_code in (("claude", 0), ("gemini", 1)):
+            with open(os.path.join(programs, name), "w") as output:
+                output.write(f'#!/bin/sh\necho "{name} $*" >> "{log}"\nexit {exit_code}\n')
+            os.chmod(output.name, 0o755)
+        settings_path = os.path.join(home, ".cursor", "mcp.json")
+        with open(settings_path, "w") as output:
+            output.write('{"mcpServers": {"other": {"command": "x"}}, "kept": 1}')
+        os.chmod(settings_path, 0o600)
+        environment = {**os.environ, "HOME": home, "PATH": programs + ":/usr/bin:/bin"}
+
+        def setup(*arguments):
+            return subprocess.run([sys.executable, TOOL, "setup", *arguments], env=environment,
+                                  cwd=self.folder.name, capture_output=True, text=True,
+                                  stdin=subprocess.DEVNULL)
+        asked = setup()
+        self.assertIn("add --yes", asked.stderr)
+        self.assertFalse(os.path.exists(log))  # nothing happens before a yes
+        result = setup("--yes")
+        self.assertIn("Claude: ready", result.stdout)
+        self.assertIn("Gemini: did not work", result.stdout)
+        self.assertIn("Cursor: ready", result.stdout)
+        self.assertNotIn("Codex", result.stdout)
+        self.assertEqual(result.returncode, 1)
+        with open(log) as source:
+            self.assertIn("claude plugin install git-burn@git-burn", source.read())
+        with open(settings_path) as source:
+            settings = json.load(source)
+        self.assertEqual((settings["kept"], sorted(settings["mcpServers"])), (1, ["git-burn", "other"]))
+        self.assertEqual(os.stat(settings_path).st_mode & 0o777, 0o600)
+        with open(settings_path, "w") as output:
+            output.write("{ not JSON")
+        self.assertIn("was not changed", setup("--yes").stdout)
+        with open(settings_path) as source:
+            self.assertEqual(source.read(), "{ not JSON")
+
+    def test_every_file_has_the_same_version(self):
+        version = load_tool().VERSION
+        folder = os.path.dirname(TOOL)
+        for name in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json", "server.json",
+                     "gemini-extension.json"):
+            with open(os.path.join(folder, name)) as source:
+                found = json.load(source)
+            self.assertEqual(found["version"], version, name)
+            for package in found.get("packages", []):
+                self.assertEqual(package["version"], version, name)
+        for name, text in (("pyproject.toml", f'version = "{version}"'), ("CHANGELOG.md", f"## {version}")):
+            with open(os.path.join(folder, name), encoding="utf-8") as source:
+                self.assertIn(text, source.read(), name)
+
+
 class McpTest(RepoTest):
     MODERN = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
               "io.modelcontextprotocol/clientCapabilities": {}}

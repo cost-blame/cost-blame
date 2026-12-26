@@ -29,3 +29,5 @@ for each sample, where `calls` is the stack as `[(filename, line)]`, innermost f
 `measure_go`: it is the shortest. `--commits`, the heatmap, replay and dollars then work by themselves.
 
 Good candidates: Ruby, Java and Kotlin, C and C++ (the Rust sampler should mostly work), PHP.
+
+Please be kind: see the [code of conduct](CODE_OF_CONDUCT.md).

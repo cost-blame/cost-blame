@@ -9,6 +9,9 @@
 - The heatmap shows in the terminal, and as a web page.
 - `git burn compare`: says whether an edit really made the program cheaper.
 - A plugin for Claude and Codex, with a skill that measures first and proves the result.
+- `git burn setup`: adds it to Claude, Codex, GitHub Copilot, Gemini, VS Code and Cursor.
+- A GitHub Action that says on a pull request whether the program got more expensive, and on which line.
+- `--json`: the result for scripts.
 - `git burn mcp`: lets coding agents measure, compare and search the history.
 - Replay: plays the heatmap from commit to commit.
 - Memory per line, measured by memray, which git burn sets up by itself.

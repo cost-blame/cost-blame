@@ -1,0 +1,19 @@
+name: git burn
+description: Shows on a pull request whether it makes your program more expensive to run, and on which line
+author: hemenduroy
+branding: { icon: activity, color: orange }
+inputs:
+  run:
+    description: "What to measure, as you would type it, such as: python bench.py"
+    required: true
+  fail:
+    description: "Set to true to fail the check when it got more expensive. Otherwise it only warns."
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GIT_BURN_RUN: ${{ inputs.run }}
+        GIT_BURN_FAIL: ${{ inputs.fail }}
+      run: python3 "$GITHUB_ACTION_PATH/tools/check_pull_request.py"

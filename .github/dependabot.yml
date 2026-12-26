@@ -1,0 +1,7 @@
+# Keeps the pinned versions of GitHub's own building blocks up to date.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: monthly }
+    groups: { actions: { patterns: ["*"] } }

@@ -4,7 +4,10 @@
 set -eu
 
 main() {
-  url="${GIT_BURN_URL:-https://raw.githubusercontent.com/hemenduroy/git-burn/main/git-burn}"
+  # The last release, which was tested. Until there is one, the newest version.
+  repo="hemenduroy/git-burn"
+  release="https://github.com/$repo/releases/latest/download/git-burn"
+  newest="https://raw.githubusercontent.com/$repo/main/git-burn"
   folder="${GIT_BURN_FOLDER:-$HOME/.local/bin}"
 
   command -v git > /dev/null || stop "git burn needs git"
@@ -15,7 +18,12 @@ main() {
   mkdir -p "$folder"
   new_file=$(mktemp "$folder/.git-burn.XXXXXX")
   trap 'rm -f "$new_file"' EXIT
-  curl -fsSL "$url" -o "$new_file" || stop "could not download $url"
+  if [ -n "${GIT_BURN_URL:-}" ]; then
+    curl -fsSL "$GIT_BURN_URL" -o "$new_file" || stop "could not download $GIT_BURN_URL"
+  else
+    curl -fsSL "$release" -o "$new_file" 2> /dev/null || curl -fsSL "$newest" -o "$new_file" ||
+      stop "could not download git burn from $newest"
+  fi
   chmod 755 "$new_file"
   version=$(python3 "$new_file" --version) || stop "the download is not git burn"
   mv "$new_file" "$folder/git-burn"
@@ -25,6 +33,7 @@ main() {
     *":$folder:"*) echo "Try it in any repo: git burn app.py" ;;
     *) add_to_path ;;
   esac
+  echo "To let your coding agents use it: git burn setup"
 }
 
 # So that a new terminal finds git burn. Adds one line to the shell's settings, and only once.

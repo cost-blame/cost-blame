@@ -20,6 +20,8 @@ classifiers = [
 ]
 
 [project.urls]
+Documentation = "https://github.com/hemenduroy/git-burn/blob/main/docs/guide.md"
+Issues = "https://github.com/hemenduroy/git-burn/issues"
 Homepage = "https://github.com/hemenduroy/git-burn"
 Changelog = "https://github.com/hemenduroy/git-burn/blob/main/CHANGELOG.md"
 

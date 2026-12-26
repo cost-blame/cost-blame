@@ -1,0 +1,9 @@
+# git burn
+
+> git blame, but for what each line costs to run. A command-line tool, MCP server and plugin that measures CPU time, memory and dollars per line, finds the commit that made a program slow, and proves whether an edit helped. Python, TypeScript, JavaScript, Go and Rust. macOS and Linux. MIT license.
+
+## Docs
+
+- [Install and use it as an agent](https://hemenduroy.github.io/git-burn/for-agents.md): start here
+- [README](https://raw.githubusercontent.com/hemenduroy/git-burn/main/README.md): what it does, plugins, and the check for pull requests
+- [Guide](https://raw.githubusercontent.com/hemenduroy/git-burn/main/docs/guide.md): every option, JSON output, accuracy, safety and limits

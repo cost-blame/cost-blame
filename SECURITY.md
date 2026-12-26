@@ -6,6 +6,8 @@ fingerprint are fixed in git burn, and any other file is refused.
 On an Azure or Google Cloud machine, it asks the machine's own metadata address (169.254.169.254) which
 size it is, to pick a price.
 
+`git burn setup` changes the settings of your coding agents, after it shows you what it will do.
+
 Three things to know:
 
 - `git burn --commits` runs code from **old commits** of the repo you are in. Only use it on repos

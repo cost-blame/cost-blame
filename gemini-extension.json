@@ -1,0 +1,11 @@
+{
+  "name": "git-burn",
+  "version": "0.1.0",
+  "description": "Finds the lines of code that cost the most to run, and proves whether an edit made them cheaper",
+  "mcpServers": {
+    "git-burn": {
+      "command": "python3",
+      "args": ["${extensionPath}/git-burn", "mcp"]
+    }
+  }
+}
