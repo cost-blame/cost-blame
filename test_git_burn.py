@@ -180,10 +180,27 @@ class GitBurnTest(RepoTest):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(problem, result.stderr)
 
-    def test_recognizes_the_computer(self):
+    def load_tool(self):
         loader = importlib.machinery.SourceFileLoader("git_burn", TOOL)
         burn = importlib.util.module_from_spec(importlib.util.spec_from_loader("git_burn", loader))
         loader.exec_module(burn)
+        return burn
+
+    def test_each_kind_of_cost_has_its_own_colors(self):
+        burn = self.load_tool()
+        for ramps in (burn.RAMPS, burn.RAMPS_256):
+            self.assertEqual(set(ramps), {"cpu", "mem", "dollars"})
+            for ramp in ramps.values():
+                self.assertEqual(len(ramp), 13)
+                self.assertEqual(len(set(ramp)), 13)
+            self.assertEqual(len({ramp[-1] for ramp in ramps.values()}), 3)
+        with mock.patch.dict(os.environ, {"COLORTERM": ""}):
+            painted = [burn.paint("x", 1, kind, True) for kind in burn.RAMPS]
+        self.assertEqual([re.search(r"48;5;(\d+)", text)[1] for text in painted],
+                         ["208", "226", "196"])
+
+    def test_recognizes_the_computer(self):
+        burn = self.load_tool()
         machines = burn.machines_by_key(burn.machine_groups(0.2))
         count = sum(len(sizes) for families in burn.machine_groups(0.2).values()
                     for sizes in families.values())
@@ -303,7 +320,7 @@ class GitBurnTest(RepoTest):
         environment.pop("NO_COLOR", None)
         colored = subprocess.run([sys.executable, TOOL, "map", "app.py"], cwd=self.folder.name,
                                  env=environment, capture_output=True, text=True).stdout
-        self.assertIn("48;5;226m", colored)  # the highest heat
+        self.assertIn("48;5;208m", colored)  # orange, the highest heat for CPU
         narrow = re.sub(r"\033\[[\d;]*m", "", colored).split("\n")
         self.assertTrue(any("★" in line for line in narrow))
         for line in narrow[1:7]:

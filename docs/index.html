@@ -38,7 +38,7 @@ button,select{font:inherit;font-size:16px;color:var(--ink);background:#1d0d27;bo
 .row code{font:13px/26px var(--mono);white-space:pre;overflow:hidden;text-overflow:ellipsis}
 .row i{font-style:normal;font-size:13px;line-height:26px;min-height:26px;text-align:center;border-radius:4px;transition:background-color .5s}
 .row.gone code{opacity:.35}.row.gone i{background:repeating-linear-gradient(135deg,transparent 0 5px,#4a3159 5px 6px)!important}
-.row.star i{font-weight:700;box-shadow:0 0 0 2px #fff,0 0 16px 3px #fde72577}
+.row.star i{font-weight:700;box-shadow:0 0 0 2px #fff,0 0 16px 3px #f0282d88}
 .total{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;justify-content:space-between;border-top:1px solid var(--line);margin-top:10px;padding-top:12px}
 .total b{font-size:24px;font-variant-numeric:tabular-nums}
 .session{background:#0b040f;border:1px solid var(--line);border-radius:14px;padding:22px;font-size:15px;display:grid;gap:14px}
@@ -130,7 +130,7 @@ Both print exactly the same.</pre></div>
 <footer class="soft"><span>git burn</span><a href="https://github.com/hemenduroy/git-burn">Source code</a><a href="https://github.com/hemenduroy/git-burn/issues">Report a problem</a><a href="https://github.com/hemenduroy/git-burn/blob/main/LICENSE">MIT license</a></footer>
 <script>{
 const rows=[[5, "def load_orders():", [0, 0, 0, 0]], [6, "    return [{\"id\": n, \"user\": n % 4000, \"total\": n % 97} for n in range(150000)]", [0.020011, 0.019985, 0.019985, 0.020006]], [9, "def find_vips(orders):", [null, 0, 0, 0]], [null, "    vips = []", [null, 0, 0, null]], [10, "    vips = set()", [null, null, null, 0]], [11, "    for order in orders:", [null, 0.001564, 0.001749, 0.001471]], [12, "        if order[\"total\"] > 60 and order[\"user\"] not in vips:", [null, 0.633643, 0.631582, 0.003527]], [null, "            vips.append(order[\"user\"])", [null, 0.00013, 0.000113, null]], [13, "            vips.add(order[\"user\"])", [null, null, null, 0]], [14, "    return vips", [null, 1e-06, 0, 0]], [17, "def sign(orders):", [null, null, 0, 0]], [18, "    signatures = []", [null, null, 0, 0]], [19, "    for order in orders:", [null, null, 0.003051, 0.002549]], [20, "        body = json.dumps(order, indent=2)", [null, null, 0.295147, 0.290711]], [21, "        signatures.append(hashlib.sha256(body.encode()).hexdigest())", [null, null, 0.057472, 0.056885]], [22, "    return signatures", [null, null, 0, 0]]], commits=[["Load orders", "Ana", 0.027232], ["Find VIP customers", "Ben", 0.655652], ["Sign every order", "Chloe", 1.016943], ["Use a set for VIPs", "Ana", 0.385444]], machines=[["AWS m7i.large", 14.0], ["Apple M4 (electricity)", 0.3365555555555556], ["Azure D2s_v5", 13.333333333333334], ["Google n2-standard-2", 13.48861111111111], ["AWS Lambda", 28.791666666666668], ["Cloudflare Workers", 20.0], ["Vercel Functions", 35.55555555555555]]; // measured by git burn, on the demo in demo.sh
-const ramp=["#2d0f45", "#46216a", "#443983", "#3b528b", "#31688e", "#28788e", "#21918c", "#22a884", "#35b779", "#6ccd5a", "#a5db36", "#d2e21b", "#fde725"];
+const ramp=["#0b3320", "#0f4a2a", "#146234", "#1c7c3e", "#3a9445", "#6aa744", "#a0b43f", "#cfb93a", "#e6a336", "#ee8433", "#f0642f", "#ee452c", "#f0282d"];
 const get=(id)=>document.getElementById(id);
 let at=2;
 const highest=Math.max(...rows.flatMap((r)=>r[2]));
@@ -147,7 +147,7 @@ function draw(){
     const cost=costs[at], cell=lines[i].lastChild, step=Math.round(Math.sqrt((cost??0)/highest)*(ramp.length-1));
     lines[i].className="row"+(cost===null?" gone":cost===top?" star":"");
     cell.textContent=cost===null?"":(cost===top?"★ ":"")+(cost>0?money(cost*rate):"0");
-    cell.style.background=ramp[step];cell.style.color=step>5?"#0b0b0b":"#fff";
+    cell.style.background=ramp[step];cell.style.color=step>3&&step<11?"#0b0b0b":"#fff";
   });
   get("sum").textContent=money(commits[at][2]*rate);
 }

@@ -14,7 +14,8 @@ commits, measures every line, and shows you.
 
 ![Replay: the cost of each line changes from commit to commit](docs/replay.gif)
 
-Lines of code go down, commits go by, and the ★ marks the most expensive line. Above, one
+Lines of code go down, commits go by, and the ★ marks the most expensive line. CPU runs from blue to
+orange, memory from purple to yellow, and dollars from green to red. Above, one
 commit added a slow search. Two commits later, a tiny fix removed it.
 
 ## Install

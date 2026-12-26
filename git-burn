@@ -74,15 +74,28 @@ SECONDS_BETWEEN_REPORTS = 3
 FEWEST_RUNS_TO_COMPARE = 5  # with 3, two equal programs look different 1 time in 10
 SMALLEST_REAL_CHANGE = 0.03
 RUNS_TO_CHECK_A_RISE = 4
-RAMP = [  # low to high, the same in the terminal and on the page
-    "#2d0f45", "#46216a", "#443983", "#3b528b", "#31688e",
-    "#28788e", "#21918c", "#22a884", "#35b779", "#6ccd5a",
-    "#a5db36", "#d2e21b", "#fde725",
-]
+RAMPS = {  # low to high, the same in the terminal and on the page
+    "cpu": [  # blue to orange
+        "#0d1b3e", "#12285a", "#173a7a", "#1f4f9b", "#2d68b8",
+        "#5580b8", "#8590a5", "#a99483", "#c69660", "#da943f",
+        "#ea8f27", "#f78a15", "#ff8a00"],
+    "mem": [  # purple to yellow
+        "#2d0f45", "#43146a", "#5c1a85", "#781f93", "#932a93",
+        "#ad3a8a", "#c44d7c", "#d8636b", "#e77c58", "#f29845",
+        "#f9b536", "#fbd12c", "#fde725"],
+    "dollars": [  # green to red
+        "#0b3320", "#0f4a2a", "#146234", "#1c7c3e", "#3a9445",
+        "#6aa744", "#a0b43f", "#cfb93a", "#e6a336", "#ee8433",
+        "#f0642f", "#ee452c", "#f0282d"],
+}
 MOST_LINES_SHOWN_WHOLE = 40  # in the terminal; longer files show only their big nodes
 MOST_BIG_NODES = 15
-# The nearest of the 256 colors that every terminal has, picked so that no two are alike.
-RAMP_256 = [17, 54, 55, 61, 25, 31, 30, 36, 35, 77, 112, 148, 226]
+# Close to those, from the 256 colors that every terminal has. No two in a row of 13 are alike.
+RAMPS_256 = {
+    "cpu": [17, 18, 19, 25, 32, 67, 103, 138, 137, 173, 172, 209, 208],
+    "mem": [53, 54, 55, 91, 127, 133, 168, 167, 173, 209, 215, 221, 226],
+    "dollars": [22, 28, 34, 70, 106, 148, 142, 178, 214, 208, 202, 160, 196],
+}
 CELL_WIDTH = 10
 NARROWEST_CODE = 20
 SHORT_GO_RUN = 0.5  # seconds: fewer than 50 samples
@@ -2839,7 +2852,7 @@ def map_data(root, path, versions, options, machine):
 def write_map(data, output_path):
     embedded = json.dumps(data).replace("<", "\\u003c")
     with open(output_path, "w", encoding="utf-8") as output:
-        output.write(MAP_PAGE.replace("__RAMP__", json.dumps(RAMP)).replace("__DATA__", embedded))
+        output.write(MAP_PAGE.replace("__RAMPS__", json.dumps(RAMPS)).replace("__DATA__", embedded))
 
 
 def print_map(data):
@@ -2871,6 +2884,7 @@ def terminal_map(data, kind, width, use_color):
             rate, unit = data["bill"] / base_total, "dollars"
     elif kind == "cpu" and data["dollarsAsked"]:
         rate, unit = dollars_per_cpu_second(data["machine"]) * data["machine"]["runs"], "dollars"
+    colors = "dollars" if unit == "dollars" else kind
     totals = [version["total"].get(kind) for version in versions]
     rows = [(row, row[kind][first:]) for row in data["rows"]
             if any(number is not None for number in row[kind][first:])]
@@ -2912,7 +2926,7 @@ def terminal_map(data, kind, width, use_color):
             text = short_cost(costs[at] * rate, unit) if costs[at] > 0 else "0"
             if costs[at] > 0 and costs[at] == heaviest[at]:
                 text = "★ " + text
-            cells.append(paint(cell(text), costs[at] / highest, use_color))
+            cells.append(paint(cell(text), costs[at] / highest, colors, use_color))
         is_removed = row["number"] is None
         lines.append(f"{dim(f'{number:>5}', use_color)} "
                      f"{dim(code, use_color) if is_removed else code} {' '.join(cells)}")
@@ -2981,20 +2995,21 @@ def dim(text, use_color):
     return f"\033[2m{text}\033[0m" if use_color else text
 
 
-def paint(text, share_of_highest, use_color):
+def paint(text, share_of_highest, colors, use_color):
     """Puts text on its heat color. Not every terminal knows more than 256 colors."""
     if not use_color:
         return text
     # The square root keeps small costs distinguishable from zero, as on the page.
-    position = round(share_of_highest ** 0.5 * (len(RAMP) - 1))
-    color = RAMP[position]
+    ramp = RAMPS[colors]
+    position = round(share_of_highest ** 0.5 * (len(ramp) - 1))
+    color = ramp[position]
     red, green, blue = (int(color[start:start + 2], 16) for start in (1, 3, 5))
     is_light = 0.3 * red + 0.59 * green + 0.11 * blue > 120
     ink = "30" if is_light else "97"
     if os.environ.get("COLORTERM") in ("truecolor", "24bit"):
         background = f"48;2;{red};{green};{blue}"
     else:
-        background = f"48;5;{RAMP_256[position]}"
+        background = f"48;5;{RAMPS_256[colors][position]}"
     return f"\033[{ink};{background}m{text}\033[0m"
 
 
@@ -4095,7 +4110,7 @@ td{height:26px;padding:0 6px;font-size:12px;white-space:nowrap}
 .number{color:var(--muted);text-align:right;min-width:32px}
 td.cell{min-width:76px;text-align:center;border-radius:4px}
 td.absent{background:repeating-linear-gradient(135deg,transparent 0 5px,#242424 5px 6px)}
-td.heaviest{font-weight:700;box-shadow:0 0 0 2px #fff,0 0 14px 3px #fde72588;position:relative}
+td.heaviest{font-weight:700;box-shadow:0 0 0 2px #fff,0 0 14px 3px var(--glow);position:relative}
 td.code{font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre}
 .code{position:sticky;left:0;z-index:1;box-shadow:0 0 0 2px var(--surface);background:var(--surface);max-width:430px;overflow:hidden;text-overflow:ellipsis}
 td.message{max-width:none;padding:12px;white-space:normal}
@@ -4163,7 +4178,7 @@ table.replay{width:100%}
 <div id="tip" hidden></div>
 <script>
 const DATA = __DATA__;
-const RAMP = __RAMP__;
+const RAMPS = __RAMPS__; // a different one for CPU, memory and dollars
 const ELSEWHERE = "Not on a line of this file: other files, starting up, or work the language does by itself, such as clearing memory.";
 const byId = (id) => document.getElementById(id);
 const versions = DATA.versions, last = versions.length - 1, base = Math.max(0, last - 1);
@@ -4314,9 +4329,11 @@ function drawTable() {
   // In big programs no line may reach 5%, so being close to the most expensive line counts too.
   const isBig = (cost, at) => cost > 0 && (cost >= 0.05 * totals[at] || (cost >= 0.01 * totals[at] && cost >= 0.25 * heaviest[at]));
   const isHot = (rowCosts) => rowCosts.some((cost, at) => cost !== null && isBig(cost, at));
-  const colorOf = (cost) => RAMP[Math.round(Math.sqrt(cost / highest) * (RAMP.length - 1))]; // square root keeps small costs distinguishable from zero
+  const ramp = RAMPS[mode];
+  const colorOf = (cost) => ramp[Math.round(Math.sqrt(cost / highest) * (ramp.length - 1))]; // square root keeps small costs distinguishable from zero
 
-  byId("ramp").style.background = `linear-gradient(90deg, ${RAMP.join(",")})`;
+  byId("ramp").style.background = `linear-gradient(90deg, ${ramp.join(",")})`;
+  table.style.setProperty("--glow", ramp[ramp.length - 1] + "88");
   byId("changeKey").textContent = last > 0 ? `▲ red costs more, ▼ blue costs less than the commit before` : "";
   byId("note").textContent = mode === "dollars"
     ? priceNote()
