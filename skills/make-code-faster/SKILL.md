@@ -1,9 +1,9 @@
 ---
-name: optimize
+name: make-code-faster
 description: Make a program use less CPU time or memory by measuring each line first and proving the result. Use when the user says something is slow or expensive to run, asks which line or commit made it slow, or asks whether an edit made it faster.
 ---
 
-# Make code cheaper to run
+# Make code faster and cheaper to run
 
 Use the git-burn tools. Do not guess which line is slow, and do not say that something got faster
 without `compare`.

@@ -26,5 +26,5 @@ process.terminate()
 
 print("servers:", {name: sorted(server["tools"]) for name, server in servers.items()})
 assert sorted(servers["git-burn"]["tools"]) == ["commits", "compare", "measure"]
-assert "optimize" in skills, skills
+assert "make-code-faster" in skills, skills
 print("Codex found the tools and the skill")

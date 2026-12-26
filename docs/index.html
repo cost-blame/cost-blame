@@ -57,6 +57,7 @@ footer{padding:28px max(5vw,16px);border-top:1px solid var(--line);display:flex;
 @media(max-width:900px){.hero>div,.two{grid-template-columns:minmax(0,1fr)}.facts{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:600px){.cmds div{grid-template-columns:minmax(0,1fr)}.row code{font-size:11.5px}.row{grid-template-columns:minmax(0,1fr) 78px}.session{padding:14px}nav .hide{display:none}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}.row i{transition:none}}
+.shot{margin:0}.shot img{display:block;width:100%;height:auto;border-radius:16px;border:1px solid var(--line)}.shot figcaption{margin-top:10px;font-size:14px;color:#b9a8c9}
 </style>
 <nav><a href="#top"><img src="icon.svg" alt="" width="30" height="30" style="border:0;border-radius:6px"><b>git burn</b></a><span></span><a class="hide" href="#agents">For agents</a><a class="hide" href="#cost">Cost</a><a href="#install">Install</a><a href="https://github.com/hemenduroy/git-burn">GitHub</a></nav>
 <main id="top">
@@ -92,15 +93,9 @@ footer{padding:28px max(5vw,16px);border-top:1px solid var(--line);display:flex;
 Both print exactly the same.</pre></div>
   <small>A real Claude Code session with the plugin, shortened.</small>
  </div>
- <div class="session" id="codex">
-  <p class="you">report.py is expensive to run. Make it cheaper without changing what it prints.</p>
-  <div><span class="tool">git-burn: measure</span><pre>374 ms of CPU time. The most expensive lines:
-<mark>310 ms  83%</mark>  report.py:17  return sum(1 for ms in times if ms &lt; row["ms"]) / len(times)</pre></div>
-  <div><span class="tool">git-burn: compare</span><pre><mark>CHEAPER: 82% less</mark>, 363 ms -&gt; 67 ms of CPU time. True in every one of the runs.
-Both print exactly the same.</pre></div>
-  <p>Updated report.py to sort timings once per page and use binary search for each rank.</p>
-  <small>The same task in a real Codex session, shortened.</small>
- </div></div>
+ <figure class="shot"><img src="plugin-codex.png" width="800" height="545" alt="Codex in OpenAI's desktop app uses git burn to make report.py use 81% less CPU time, with exactly the same output">
+  <figcaption>The same task in OpenAI's desktop app.</figcaption></figure>
+</div></div>
 </div></section>
 
 <section class="band" id="cost"><div class="two">

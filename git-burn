@@ -3664,8 +3664,9 @@ def comparison_verdict(before, now):
 
 
 MCP_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+# Codex shows its agent only the first line until it uses a tool, so that line says when to use them.
 MCP_INSTRUCTIONS = """\
-Use these tools to make code cheaper to run, and to prove it.
+Use when code is slow or expensive to run: finds the slow line, and proves that a fix made it faster.
 1. measure, with a command that does realistic work for about a second or more. If nothing suitable
    exists, write a small benchmark script and measure that.
 2. Improve the most expensive line first. Costs include the library code that a line calls. A line
