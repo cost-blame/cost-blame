@@ -12,6 +12,8 @@ across commits. One Python file (`git-burn`), standard library only.
   counts paths from the plugin's folder and does not fill in variables.
 - Prices sit in `git-burn` between two marker lines. Do not edit them there: run `python3
   prices/update.py` before a release, and look at what it says has changed.
+- Never ask users to install or configure something that git burn can do itself.
+- memray's version and fingerprints: `python3 tools/update_memray.py`, then test on 3.11 and later.
 - `git burn mcp` may only write protocol messages to standard output.
 - Never show a cost the tool did not measure. Label estimates as estimates.
 - Never write into the user's working tree except the HTML they asked for.

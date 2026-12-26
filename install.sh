@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs git burn for your user only: curl -fsSL .../install.sh | sh
-# It is one file. To remove it, delete that file.
+# It is one file. To remove it, delete that file, and ~/.local/share/git-burn if it is there.
 set -eu
 
 main() {
@@ -22,10 +22,33 @@ main() {
   echo "Installed $version in $folder"
 
   case ":$PATH:" in
-    *":$folder:"*) echo "Try it in any repo: git burn -h" ;;
-    *) echo "Now add this line to your shell's settings, such as ~/.zshrc or ~/.bashrc:"
-       echo "  export PATH=\"$folder:\$PATH\"" ;;
+    *":$folder:"*) echo "Try it in any repo: git burn app.py" ;;
+    *) add_to_path ;;
   esac
+}
+
+# So that a new terminal finds git burn. Adds one line to the shell's settings, and only once.
+add_to_path() {
+  line="export PATH=\"$folder:\$PATH\""
+  case "${SHELL:-}" in
+    */zsh) settings="${ZDOTDIR:-$HOME}/.zshrc" ;;
+    */bash) settings="$HOME/.bashrc"
+            if [ "$(uname)" = Darwin ]; then
+              settings="$HOME/.bash_profile"
+              # Bash skips .profile once there is a .bash_profile, so do not create one next to it.
+              if [ ! -f "$settings" ] && [ -f "$HOME/.profile" ]; then settings="$HOME/.profile"; fi
+            fi ;;
+    */fish) settings="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/git-burn.fish"
+            line="fish_add_path \"$folder\""
+            mkdir -p "$(dirname "$settings")" ;;
+    *) settings="$HOME/.profile" ;;
+  esac
+  if ! grep -qsF "$line" "$settings"; then
+    printf '\n# Added by git burn\n%s\n' "$line" >> "$settings" ||
+      stop "could not write to $settings. Add this line to it: $line"
+    echo "Added $folder to your PATH, in $settings"
+  fi
+  echo "Open a new terminal, then try it in any repo: git burn app.py"
 }
 
 stop() {

@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/hemenduroy/git-burn/main/install.sh
 Or with a Python tool manager: `pipx install git+https://github.com/hemenduroy/git-burn`, or
 `uv tool install git+https://github.com/hemenduroy/git-burn`.
 
-It is one file with no dependencies. It needs git and Python 3.9 or later, on macOS or Linux, also
+It is one file, with nothing else to set up. It needs git and Python 3.9 or later, on macOS or Linux, also
 if your project is in another language. Then, in any repo:
 
 ```sh
@@ -170,7 +170,9 @@ the command and ask first.
 
 - Each commit runs in a temporary copy that is removed afterwards. Your files, branch and
   uncommitted work are not touched.
-- Nothing leaves your computer. No account, no telemetry. On an Azure or Google Cloud machine it asks
+- Nothing leaves your computer. No account, no telemetry. It goes online once: the first `--mem` run
+  downloads memray (2 to 12 MB) from PyPI into `~/.local/share/git-burn`, and checks that it is the exact
+  file git burn was tested with. On an Azure or Google Cloud machine it asks
   that machine for its own size, at an address that only exists inside it.
 - Measurements live in `.git/burn`, so they cannot be committed by accident.
 
@@ -219,7 +221,7 @@ No AI and no guessing: it uses real timers.
 |---|---|
 | **Python** | Checks which line is running 200 times a second, then times the lines around it for a moment to see which one is slow |
 | **TypeScript, JavaScript** | Reads the detailed log of V8, the engine inside Node, including functions it merged together |
-| **Python memory** | Uses [memray](https://github.com/bloomberg/memray) if you add it (Python 3.11 or later): `git burn --mem` prints the command. Without it, a slower tracer that comes with Python |
+| **Python memory** | Uses [memray](https://github.com/bloomberg/memray), which git burn sets up by itself the first time. Before Python 3.11, or offline, a slower tracer that comes with Python |
 | **Go** | Uses Go's own profiler, which it switches on without changing your files |
 | **Rust** | Builds with `--release`, then samples every thread that used the CPU, 1000 times a second |
 

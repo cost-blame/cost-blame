@@ -1,6 +1,8 @@
 # Security
 
 git burn runs your own program, on your own machine. It sends nothing anywhere.
+The first `--mem` run downloads [memray](https://pypi.org/project/memray/) from PyPI. Version and
+fingerprint are fixed in git burn, and any other file is refused.
 On an Azure or Google Cloud machine, it asks the machine's own metadata address (169.254.169.254) which
 size it is, to pick a price.
 

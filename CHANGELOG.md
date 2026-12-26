@@ -11,7 +11,7 @@
 - A plugin for Claude and Codex, with a skill that measures first and proves the result.
 - `git burn mcp`: lets coding agents measure, compare and search the history.
 - Replay: plays the heatmap from commit to commit.
-- Memory per line, measured by memray if it is there. It is 2 to 5 times faster than without.
+- Memory per line, measured by memray, which git burn sets up by itself.
 - CPU, memory (Python) and dollar views, each with its own colors.
 - Dollars on about 1,300 machines from official prices: AWS, Azure, Google Cloud, serverless, Macs and
   PCs. The computer it runs on is recognized; `--machine`, a dropdown or `burn.machine` picks another.

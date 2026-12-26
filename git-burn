@@ -23,10 +23,10 @@ import functools
 import gc
 import gzip
 import hashlib
-import importlib.util
 import json
 import math
 import os
+import platform
 import re
 import resource
 import runpy
@@ -44,6 +44,7 @@ import unicodedata
 import tracemalloc
 import urllib.parse
 import warnings
+import zipfile
 from collections import defaultdict
 
 VERSION = "0.1.0"
@@ -114,6 +115,48 @@ NARROWEST_CODE = 20
 SHORT_GO_RUN = 0.5  # seconds: fewer than 50 samples
 SHORT_RUN = 0.3
 SKIPPED_FOLDERS = {"site-packages", "dist-packages", ".venv", "venv", "node_modules", "vendor", ".git"}
+
+# --- memray, written by tools/update_memray.py ---
+MEMRAY_VERSION = "1.21.0"
+MEMRAY_HELPER = ("4.16.0", "49d3b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80")
+MEMRAY_FILES = """
+cp311-cp311-macosx_10_14_x86_64 88551cbc31e5d27f2b49f141a5a9664efdb68f5697cc190601f9a76b344b3729
+cp311-cp311-macosx_11_0_arm64 1d2272a6d38982912806a5e51998cb6b90725d693fcdc08237f2c65ad95bc90d
+cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64 d96890960f4c24b1d6cab16aa0e06464c64e5f124ca058ff6cb2d7b563b7bff5
+cp311-cp311-manylinux_2_26_aarch64.manylinux_2_28_aarch64 bfb855f5450b6f29866dce9b84b68ee9982a2f14928e237542e3998bc3acbf22
+cp311-cp311-musllinux_1_2_x86_64 5dc5fab67236836fb0d9b8d1ac36eefcd5539236eeaf1509b833cc72663a9b60
+cp312-cp312-macosx_10_14_x86_64 394369f4fbb765e20051bb5286507ff487d2657a69b56162153c534fdb951711
+cp312-cp312-macosx_11_0_arm64 be6bdd3f3bbc36bcd3b1c028e05d3bffbb93cce806952f4c88da2e462b2aebe9
+cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64 5767dd5f064ae1673368f43e24352a99d395d14e8a37abdf4951cb8108b32172
+cp312-cp312-manylinux_2_26_aarch64.manylinux_2_28_aarch64 90aa8da73bfaf2e20d96f1742eb8033cdbe6771a639605dbb6b1d51a6f721c4e
+cp312-cp312-musllinux_1_2_x86_64 a2b5c5fbf4ef4e4ce911e226d9a084a0671124e9b85dc135e35eaedd49dcc649
+cp313-cp313-macosx_10_14_x86_64 d751e73f93805472b6755d887167ea45ecac89ae29a126fb25dea3e011ba320e
+cp313-cp313-macosx_11_0_arm64 a81f3a5290c9b20012700b104802ff181fe8bbd667c87087eb030736e735fb8a
+cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64 cda33c79feeb2d0109b2c0c3b6fcc4119e91ad22691b40038fe4467ec3195cc3
+cp313-cp313-manylinux_2_26_aarch64.manylinux_2_28_aarch64 7e8690164859f2d1062f125728545d251b814f045493d789e8bf1b4e65ffe6be
+cp313-cp313-musllinux_1_2_x86_64 c4d28d2a2128f28dd2f223f9326d37508019e6b3520f8d0662d144f1509d18a3
+cp314-cp314-macosx_10_15_x86_64 68b53a8905d520d6b991c6ad0b8d454ed969a9be0ba0c9e166d3d2ea622fac34
+cp314-cp314-macosx_11_0_arm64 4edb8d759cda9fafb848133263f5b720cb50c88f314eb2d57a42cee2d9cb4c93
+cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64 3b20afa779336abc5b9442e09f6be88dee1eddf9214f8f8ae90f426d61d5907f
+cp314-cp314-manylinux_2_26_aarch64.manylinux_2_28_aarch64 b8b7328bff6900ec109972614ba2b9a1642581dee836f59c1440641284529773
+cp314-cp314-musllinux_1_2_x86_64 b6397d00c5a2231d0be3197b5a5f3c3f4cf493fd76e2bdeedabe0c7a4db509af
+cp314-cp314t-macosx_10_15_x86_64 04ac8229c1993165a5847457b2c2fc4c2eca4999754b3c62c1150311c3b4044e
+cp314-cp314t-macosx_11_0_arm64 7656de421099263163e95894e1e0700984ba4e846b9f1dd8843da673cfe831d5
+cp314-cp314t-manylinux2014_x86_64.manylinux_2_17_x86_64 54769a223cc0801e593e2a18c9d1076a2b17c7a477d28285ee16ffe4b6ce0af6
+cp314-cp314t-manylinux_2_26_aarch64.manylinux_2_28_aarch64 231d526d46e6f6bad06d196b36bfc9d482c06acc70450a61c9ee9b6d4c2cd2ee
+cp314-cp314t-musllinux_1_2_x86_64 f34fb8fa9e12e8d47847a58c97bbdc5ef28ddba833d85df6c9185982e3fa5088
+cp315-cp315-macosx_10_15_x86_64 72504b4479d4b36590695f65dbe42f8967fa8ece654c033b0835f615d6617565
+cp315-cp315-macosx_11_0_arm64 5da62ee7f5af3ec0ce9aa39a2628781ac1fb1a992816c72a7d5b5c4241e03559
+cp315-cp315-manylinux2014_x86_64.manylinux_2_17_x86_64 6f48e57f967f32f5e8a799636f2ab4fbfe67b06faa9b6b4e50f59c5a48b3970d
+cp315-cp315-manylinux_2_26_aarch64.manylinux_2_28_aarch64 6956030aba02f49ce81661d6f08a109388357f6576e3e933a0a86ea4ee261f63
+cp315-cp315-musllinux_1_2_x86_64 47ac947b07de1f8255a6890f4c5df6782150c9d74c02f3d97a17a728ec2f4b36
+cp315-cp315t-macosx_10_15_x86_64 bade588d970eddc8efbfaa1b14ce9e040a2c37775c96e63566ab82b27c933fad
+cp315-cp315t-macosx_11_0_arm64 056f6b99aaf6125415fe4af40e1fde75d0a0a454707b10af616a4b895da9bd43
+cp315-cp315t-manylinux2014_x86_64.manylinux_2_17_x86_64 56ff0104081700931173b20789af905c2d1863ad9628a0de82e996ae4bb04e71
+cp315-cp315t-manylinux_2_26_aarch64.manylinux_2_28_aarch64 36bf01f8db5fdf732c57e4ba36234d059a6243a92a209c0f376efea998694924
+cp315-cp315t-musllinux_1_2_x86_64 11065d0fb8d17353acfe905ebb82b2b80f32ef838daa9e027a78e50e62352b65
+"""
+# --- End of memray ---
 
 # --- Prices, written by prices/update.py ---
 PRICES_READ_ON = "2026-12-25"
@@ -697,7 +740,7 @@ class CpuMeter:
 
 @contextlib.contextmanager
 def memray_folder_on_path():
-    """Lets Python find memray where our advice puts it: away from the project's own packages."""
+    """Lets Python find memray in git burn's own folder, away from the project's packages."""
     folder = memray_folder()
     before = set(sys.modules)
     sys.path.insert(0, folder)
@@ -713,17 +756,55 @@ def memray_folder_on_path():
 
 
 def memray_folder():
-    python = sys.implementation.cache_tag + getattr(sys, "abiflags", "")
-    return os.path.join(os.path.expanduser("~"), ".local", "share", "git-burn", python)
+    python = f"cp{sys.version_info[0]}{sys.version_info[1]}{getattr(sys, 'abiflags', '')}"
+    return os.path.join(os.path.expanduser("~"), ".local", "share", "git-burn",
+                        f"memray-{MEMRAY_VERSION}-{python}")
 
 
-def memray_advice():
-    installer = [sys.executable, "-m", "pip", "install"]
-    if importlib.util.find_spec("pip") is None:
-        installer = ["uv", "pip", "install", "--python", sys.executable]  # uv leaves pip out
-    command = [*installer, "--no-deps", "--target", memray_folder(), "memray", "typing_extensions"]
-    return ("Memory runs are 2 to 5 times faster with memray, an open-source profiler (2 MB). "
-            "To add it:\n  " + shlex.join(command))
+def set_up_memray():
+    """Puts memray in git burn's own folder. Needs no pip, as many projects do not have it."""
+    folder = memray_folder()
+    system = {"darwin": "macosx"}.get(sys.platform, "musllinux")
+    if platform.libc_ver()[0] == "glibc":
+        system = "manylinux"
+    wanted = f"-{os.path.basename(folder).rpartition('-')[2]}-{system}"
+    files = [line.split() for line in MEMRAY_FILES.split("\n")
+             if wanted in line and line.split()[0].endswith("_" + platform.machine())]
+    if not files:
+        raise OSError("there is no memray for this computer and Python")
+    kind, fingerprint = files[0]
+    helper_version, helper_fingerprint = MEMRAY_HELPER
+    os.makedirs(os.path.dirname(folder), exist_ok=True)
+    print("git burn: setting up memory measuring. This happens once.", file=sys.stderr, flush=True)
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(folder)) as unfinished:
+        ready = os.path.join(unfinished, "ready")
+        for name, expected in (
+                (f"memray-{MEMRAY_VERSION}-{kind}.whl", fingerprint),
+                (f"typing_extensions-{helper_version}-py3-none-any.whl", helper_fingerprint)):
+            path = os.path.join(unfinished, name)
+            download(f"https://files.pythonhosted.org/packages/{expected[:2]}/{expected[2:4]}/"
+                     f"{expected[4:]}/{name}", path)
+            with open(path, "rb") as file:
+                if hashlib.blake2b(file.read(), digest_size=32).hexdigest() != expected:
+                    raise OSError(f"{name} is not the file it should be")
+            with zipfile.ZipFile(path) as package:
+                package.extractall(ready)
+        if not os.path.isdir(folder):  # another run may have been faster
+            os.rename(ready, folder)
+
+
+def download(address, path):
+    curl = shutil.which("curl")
+    if curl is None:
+        import urllib.request  # slow to load, and rarely needed
+        with urllib.request.urlopen(address, timeout=30) as answer, open(path, "wb") as output:
+            shutil.copyfileobj(answer, output)
+        return
+    # First choice, because some Pythons on macOS cannot check who they are talking to.
+    finished = subprocess.run([curl, "-fsSL", "--connect-timeout", "10", "--max-time", "120",
+                               "-o", path, address], capture_output=True, text=True)
+    if finished.returncode != 0:
+        raise OSError(last_line(finished.stderr) or "the download failed")
 
 
 class MemrayMeter:
@@ -774,13 +855,18 @@ def choose_memory_meter(paths, scratch):
     if sys.version_info < OLDEST_PYTHON_FOR_MEMRAY:
         return MemoryMeter(paths)
     try:
+        if not os.path.isdir(memray_folder()):
+            set_up_memray()
         return MemrayMeter(paths, scratch)
-    except ImportError:
-        return MemoryMeter(paths)
+    except (OSError, ImportError, zipfile.BadZipFile) as problem:
+        meter = MemoryMeter(paths)
+        meter.note = ("This took the slow way of measuring memory, as the fast one could not be set "
+                      f"up: {printable(str(problem))}")
+        return meter
 
 
 class MemoryMeter:
-    """Used without memray. Records which repo lines were holding memory at the highest point seen.
+    """Used where memray is not available. Records which repo lines were holding memory at the highest point seen.
 
     Listing what is held takes seconds, so it is not done while the script runs. Each new high
     point is kept as a frozen copy of the process, which takes the system a few milliseconds.
@@ -788,6 +874,7 @@ class MemoryMeter:
     """
 
     unit = "bytes"
+    note = None
 
     def __init__(self, paths):
         self.paths = paths
@@ -2472,8 +2559,8 @@ def save_profile(meter, root, destination, history_path, kind, version, script_p
     if machine is not None:
         result["dollars_per_second"] = dollars_per_cpu_second(machine) * machine["runs"]
         result["price_note"] = price_note(machine)
-    if isinstance(meter, MemoryMeter) and sys.version_info >= OLDEST_PYTHON_FOR_MEMRAY:
-        result["advice"] = memray_advice()
+    if getattr(meter, "note", None):
+        result["note"] = meter.note
     if not options.copy_of:
         add_owners(root, result["lines"][:LINES_AFTER_RUN])
     if options.scratch:
@@ -2512,8 +2599,8 @@ def run_report(result, limit, use_color=False):
         rows.append("  This was a short run, so small lines are uncertain. Give it more work.")
     if "price_note" in result:
         rows += ["", result["price_note"]]
-    if "advice" in result:
-        rows += ["", result["advice"]]
+    if "note" in result:
+        rows += ["", result["note"]]
     return rows
 
 
@@ -3208,8 +3295,8 @@ def command_commits(arguments):
     if biggest_rise:
         print("\n" + biggest_rise)
     print(f"\nWeb page with {len(measured)} commit(s): {output_path}")
-    if options.mem and options.advice:
-        print("\n" + options.advice)
+    if options.mem and options.note:
+        print("\n" + options.note)
 
 
 def cpu_entries(commits):
@@ -3360,7 +3447,7 @@ def confirm_commits(options, root, commits):
         print(f"If a commit looks more expensive, up to {2 * RUNS_TO_CHECK_A_RISE} more runs check "
               "whether it really is.")
     if options.mem:
-        print("Memory runs are slower than normal: up to 10 times with memray, up to 50 times without.")
+        print("Memory runs can be up to 10 times slower than normal.")
     if git("-C", root, "status", "--porcelain", "--untracked-files=no").strip():
         print("Your uncommitted edits are not included.")
     if not options.yes:
@@ -3396,7 +3483,7 @@ def measure_commit(root, commit, language, python, script, script_path, options,
             if problem is None:
                 cost = format_cost(result["total"], result["unit"])
                 costs.append(cost + missed_peak_note(result["missed_peak"]))
-                options.advice = result.get("advice")
+                options.note = result.get("note")
             else:
                 problem = printable(problem)
                 return costs, f"memory failed: {problem}" if costs else f"skipped: {problem}"

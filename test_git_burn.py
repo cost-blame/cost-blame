@@ -339,13 +339,11 @@ class GitBurnTest(RepoTest):
 
 
 class MemoryTest(RepoTest):
-    """Without memray, whether or not this computer has it."""
+    """Without memray, as on a computer that cannot get it."""
 
     def setUp(self):
         super().setUp()
-        home = tempfile.TemporaryDirectory()
-        self.addCleanup(home.cleanup)
-        self.home = home.name
+        self.home = os.devnull  # nothing can be stored there
 
     def shell(self, *command):
         environment = {**os.environ, "HOME": getattr(self, "home", os.environ["HOME"])}
@@ -354,7 +352,7 @@ class MemoryTest(RepoTest):
 
     def check_short_spike(self, result):
         self.assertIn("missed a short spike to 40", result.stderr)
-        self.assertEqual("faster with memray" in result.stderr, sys.version_info >= (3, 11))
+        self.assertEqual("the slow way" in result.stderr, sys.version_info >= (3, 11))
 
     def test_memory_finds_the_lines_holding_it(self):
         self.write("work.py", (
@@ -398,8 +396,7 @@ class MemoryTest(RepoTest):
         self.assertAlmostEqual(self.profile("mem")["files"]["work.py"]["lines"]["2"] / 1e6, 54, delta=1)
 
 
-@unittest.skipUnless(sys.version_info >= (3, 11) and os.path.isdir(load_tool().memray_folder()),
-                     "git burn has no memray here")
+@unittest.skipUnless(sys.version_info >= (3, 11), "memray is only used from Python 3.11")
 class MemrayTest(MemoryTest):
     def setUp(self):
         super().setUp()
@@ -407,7 +404,33 @@ class MemrayTest(MemoryTest):
 
     def check_short_spike(self, result):
         self.assertAlmostEqual(self.profile("mem")["total"] / 1024 / 1024, 40, delta=1)
-        self.assertNotIn("memray", result.stderr)
+        self.assertNotIn("the slow way", result.stderr)
+
+    def test_sets_itself_up_once(self):
+        self.write("work.py", "kept = bytearray(30_000_000)\n")
+        with tempfile.TemporaryDirectory() as home:
+            self.home = home
+            first, second = self.burn("--mem", "work.py"), self.burn("--mem", "work.py")
+            self.assertIn("setting up memory measuring", first.stderr)
+            self.assertNotIn("setting up", second.stderr)
+            for result in (first, second):
+                self.assertIn("28.6 MB", result.stderr)
+                self.assertNotIn("the slow way", result.stderr)
+            folder = os.path.join(home, ".local", "share", "git-burn")
+            self.assertEqual(len(os.listdir(folder)), 1)
+
+    def test_refuses_a_file_that_was_changed(self):
+        burn = load_tool()
+
+        def download(_address, path):
+            with open(path, "wb") as output:
+                output.write(b"something else")
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.dict(os.environ, {"HOME": home}), \
+                mock.patch.object(burn, "download", download):
+            with self.assertRaisesRegex(OSError, "not the file it should be"):
+                burn.set_up_memray()
+            self.assertEqual(os.listdir(os.path.dirname(burn.memray_folder())), [])
 
     def test_lines_inside_short_functions(self):
         self.write("work.py", (
