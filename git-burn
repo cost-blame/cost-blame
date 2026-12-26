@@ -2925,6 +2925,10 @@ def command_machines(arguments):
     _provider, computer = this_computer()
     detected = machine_key(computer)
     words = [machine_key(word) for word in options.words]
+    if detected in machines_by_key(groups):
+        print(f"This computer: {detected}")
+    else:
+        print(f"There is no price for this computer ({printable(computer) or 'unknown'}).")
     print("Dollars for an hour of one CPU, and of the whole machine:")
     found_any = False
     for provider, families in groups.items():
