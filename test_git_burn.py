@@ -712,7 +712,8 @@ class OtherLanguagesTest(RepoTest):
             "process.exit(3);\n"))
         result = self.burn("run", "node", "wait.js")
         self.assertEqual(result.returncode, 3, result.stderr)
-        self.assertGreater(self.share("wait.js", 2), 0.8, self.lines_of("wait.js"))
+        # Starting `sleep` costs real CPU time. Were waiting counted, line 2 would be under 0.35.
+        self.assertGreater(self.share("wait.js", 2), 0.7, self.lines_of("wait.js"))
 
     @needs("node")
     def test_node_names_the_first_line_of_a_long_call(self):
