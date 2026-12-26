@@ -41,12 +41,12 @@ button,select{font:inherit;font-size:16px;color:var(--ink);background:#1d0d27;bo
 .row.star i{font-weight:700;box-shadow:0 0 0 2px #fff,0 0 16px 3px #fde72577}
 .total{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;justify-content:space-between;border-top:1px solid var(--line);margin-top:10px;padding-top:12px}
 .total b{font-size:24px;font-variant-numeric:tabular-nums}
-#session{background:#0b040f;border:1px solid var(--line);border-radius:14px;padding:22px;font-size:15px;display:grid;gap:14px}
-#session>div{display:grid;gap:6px}
-#session .you{background:var(--deep);border-radius:10px;padding:10px 14px;justify-self:end;max-width:90%}
-#session .tool{color:var(--teal);font:600 13.5px/1.5 var(--mono)}
-#session pre{margin:0;font:13px/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;background:#190b21;border-radius:8px;padding:10px 12px}
-#session mark{background:var(--hot);color:#120718;border-radius:3px;padding:0 4px;font-weight:700}
+.session{background:#0b040f;border:1px solid var(--line);border-radius:14px;padding:22px;font-size:15px;display:grid;gap:14px}
+.session>div{display:grid;gap:6px}
+.session .you{background:var(--deep);border-radius:10px;padding:10px 14px;justify-self:end;max-width:90%}
+.session .tool{color:var(--teal);font:600 13.5px/1.5 var(--mono)}
+.session pre{margin:0;font:13px/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;background:#190b21;border-radius:8px;padding:10px 12px}
+.session mark{background:var(--hot);color:#120718;border-radius:3px;padding:0 4px;font-weight:700}
 .facts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:28px clamp(24px,4vw,56px);margin-top:32px}
 .cmds{display:grid;gap:10px;margin-top:28px}
 .cmds div{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:4px 24px;padding-block:12px;border-top:1px solid var(--line)}
@@ -55,7 +55,7 @@ img{max-width:100%;height:auto;display:block;border-radius:12px;border:1px solid
 .go{display:inline-flex;align-items:center;min-height:48px;padding:0 20px;border-radius:10px;background:var(--hot);color:#120718;font-weight:700;text-decoration:none;justify-self:start}
 footer{padding:28px max(5vw,16px);border-top:1px solid var(--line);display:flex;flex-wrap:wrap;gap:8px 24px}
 @media(max-width:900px){.hero>div,.two{grid-template-columns:minmax(0,1fr)}.facts{grid-template-columns:minmax(0,1fr)}}
-@media(max-width:600px){.cmds div{grid-template-columns:minmax(0,1fr)}.row code{font-size:11.5px}.row{grid-template-columns:minmax(0,1fr) 78px}#session{padding:14px}nav .hide{display:none}}
+@media(max-width:600px){.cmds div{grid-template-columns:minmax(0,1fr)}.row code{font-size:11.5px}.row{grid-template-columns:minmax(0,1fr) 78px}.session{padding:14px}nav .hide{display:none}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}.row i{transition:none}}
 </style>
 <nav><a href="#top"><img src="icon.svg" alt="" width="30" height="30" style="border:0;border-radius:6px"><b>git burn</b></a><span></span><a class="hide" href="#agents">For agents</a><a class="hide" href="#cost">Cost</a><a href="#install">Install</a><a href="https://github.com/hemenduroy/git-burn">GitHub</a></nav>
@@ -83,7 +83,7 @@ footer{padding:28px max(5vw,16px);border-top:1px solid var(--line);display:flex;
   <div class="copy"><code>codex plugin marketplace add hemenduroy/git-burn</code><button>Copy</button></div>
   <div class="copy"><code>codex plugin add git-burn@git-burn</code><button>Copy</button></div>
  </div>
- <div id="session">
+ <div class="stack"><div class="session" id="session">
   <p class="you">report.py is expensive to run. Make it cheaper without changing what it prints.</p>
   <div><span class="tool">git-burn: measure</span><pre>366 ms of CPU time. The most expensive lines:
 <mark>297 ms  81%</mark>  report.py:17  return sum(1 for ms in times if ms &lt; row["ms"]) / len(times)</pre></div>
@@ -92,6 +92,15 @@ footer{padding:28px max(5vw,16px);border-top:1px solid var(--line);display:flex;
 Both print exactly the same.</pre></div>
   <small>A real Claude Code session with the plugin, shortened.</small>
  </div>
+ <div class="session" id="codex">
+  <p class="you">report.py is expensive to run. Make it cheaper without changing what it prints.</p>
+  <div><span class="tool">git-burn: measure</span><pre>374 ms of CPU time. The most expensive lines:
+<mark>310 ms  83%</mark>  report.py:17  return sum(1 for ms in times if ms &lt; row["ms"]) / len(times)</pre></div>
+  <div><span class="tool">git-burn: compare</span><pre><mark>CHEAPER: 82% less</mark>, 363 ms -&gt; 67 ms of CPU time. True in every one of the runs.
+Both print exactly the same.</pre></div>
+  <p>Updated report.py to sort timings once per page and use binary search for each rank.</p>
+  <small>The same task in a real Codex session, shortened.</small>
+ </div></div>
 </div></section>
 
 <section class="band" id="cost"><div class="two">

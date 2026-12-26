@@ -63,6 +63,10 @@ Start a new chat afterwards, so that the app loads it.
 
 <p align="center"><img src="docs/plugin.png" alt="A Claude Code session: git burn finds the line that takes 81% of the time, Claude fixes it, and git burn confirms 83% less CPU time" width="820"></p>
 
+The same task in Codex:
+
+<p align="center"><img src="docs/plugin-codex.png" alt="A Codex session: git burn finds the line that takes 83% of the time, Codex fixes it, and git burn confirms 82% less CPU time" width="820"></p>
+
 <details>
 <summary>Cursor, VS Code, the Chat tab of Claude Desktop, and others</summary>
 
