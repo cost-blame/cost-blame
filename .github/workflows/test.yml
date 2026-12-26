@@ -35,6 +35,7 @@ jobs:
           cache: false
       - run: cargo --version
       - name: Add memray with the command git burn prints
+        if: matrix.python != '3.9'
         run: |
           cd "$(mktemp -d)" && git init -q && echo 'print(1)' > app.py
           python3 "$GITHUB_WORKSPACE/git-burn" --mem app.py 2>&1 | tee printed.txt

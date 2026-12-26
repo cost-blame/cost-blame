@@ -66,6 +66,7 @@ MEMORY_LAUNCHER = (
     "loader.exec_module(module); sys.dont_write_bytecode = False\n"
     "with module.measured_run(sys.argv[2:]) as run: run()")
 MISSED_PEAK_SHARE = 0.8
+OLDEST_PYTHON_FOR_MEMRAY = (3, 11)  # with 3.9, it loses the line number of some allocations
 VERSIONS_KEPT = 100
 COMMITS_BY_DEFAULT = 3
 COMMITS_SETTING = "burn.commits"
@@ -770,6 +771,8 @@ class MemrayMeter:
 
 
 def choose_memory_meter(paths, scratch):
+    if sys.version_info < OLDEST_PYTHON_FOR_MEMRAY:
+        return MemoryMeter(paths)
     try:
         return MemrayMeter(paths, scratch)
     except ImportError:
@@ -2469,7 +2472,7 @@ def save_profile(meter, root, destination, history_path, kind, version, script_p
     if machine is not None:
         result["dollars_per_second"] = dollars_per_cpu_second(machine) * machine["runs"]
         result["price_note"] = price_note(machine)
-    if isinstance(meter, MemoryMeter):
+    if isinstance(meter, MemoryMeter) and sys.version_info >= OLDEST_PYTHON_FOR_MEMRAY:
         result["advice"] = memray_advice()
     if not options.copy_of:
         add_owners(root, result["lines"][:LINES_AFTER_RUN])
@@ -3357,7 +3360,7 @@ def confirm_commits(options, root, commits):
         print(f"If a commit looks more expensive, up to {2 * RUNS_TO_CHECK_A_RISE} more runs check "
               "whether it really is.")
     if options.mem:
-        print("Memory runs are slower than normal: 2 to 5 times with memray, 5 to 50 times without.")
+        print("Memory runs are slower than normal: up to 10 times with memray, up to 50 times without.")
     if git("-C", root, "status", "--porcelain", "--untracked-files=no").strip():
         print("Your uncommitted edits are not included.")
     if not options.yes:

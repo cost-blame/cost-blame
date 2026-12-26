@@ -219,7 +219,7 @@ No AI and no guessing: it uses real timers.
 |---|---|
 | **Python** | Checks which line is running 200 times a second, then times the lines around it for a moment to see which one is slow |
 | **TypeScript, JavaScript** | Reads the detailed log of V8, the engine inside Node, including functions it merged together |
-| **Python memory** | Uses [memray](https://github.com/bloomberg/memray) if you add it: `git burn --mem` prints the command. Without it, a slower tracer that comes with Python |
+| **Python memory** | Uses [memray](https://github.com/bloomberg/memray) if you add it (Python 3.11 or later): `git burn --mem` prints the command. Without it, a slower tracer that comes with Python |
 | **Go** | Uses Go's own profiler, which it switches on without changing your files |
 | **Rust** | Builds with `--release`, then samples every thread that used the CPU, 1000 times a second |
 

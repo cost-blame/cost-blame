@@ -354,7 +354,7 @@ class MemoryTest(RepoTest):
 
     def check_short_spike(self, result):
         self.assertIn("missed a short spike to 40", result.stderr)
-        self.assertIn("faster with memray", result.stderr)
+        self.assertEqual("faster with memray" in result.stderr, sys.version_info >= (3, 11))
 
     def test_memory_finds_the_lines_holding_it(self):
         self.write("work.py", (
@@ -398,7 +398,8 @@ class MemoryTest(RepoTest):
         self.assertAlmostEqual(self.profile("mem")["files"]["work.py"]["lines"]["2"] / 1e6, 54, delta=1)
 
 
-@unittest.skipUnless(os.path.isdir(load_tool().memray_folder()), "git burn has no memray here")
+@unittest.skipUnless(sys.version_info >= (3, 11) and os.path.isdir(load_tool().memray_folder()),
+                     "git burn has no memray here")
 class MemrayTest(MemoryTest):
     def setUp(self):
         super().setUp()
@@ -407,6 +408,17 @@ class MemrayTest(MemoryTest):
     def check_short_spike(self, result):
         self.assertAlmostEqual(self.profile("mem")["total"] / 1024 / 1024, 40, delta=1)
         self.assertNotIn("memray", result.stderr)
+
+    def test_lines_inside_short_functions(self):
+        self.write("work.py", (
+            "a = [bytearray(9_000_000) for n in range(6)]\n"
+            "b = (lambda: bytearray(30_000_000))()\n"
+            "c = [\n"
+            "    bytearray(5_000_000)\n"
+            "    for n in range(2)]\n"))
+        self.burn("--mem", "work.py")
+        lines = self.profile("mem")["files"]["work.py"]["lines"]
+        self.assertEqual([round(lines[number] / 1e6) for number in "124"], [54, 30, 10])
 
     def test_the_program_gets_its_own_packages_and_threads_count(self):
         self.write("typing_extensions.py", "mine = True\n")
