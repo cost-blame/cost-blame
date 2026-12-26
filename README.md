@@ -30,10 +30,16 @@ It is one file with no dependencies. It needs git and Python 3.9 or later, on ma
 if your project is in another language. Then, in any repo:
 
 ```sh
-git burn backfill 10 app.py     # which commit made it slow? draws the heatmap
+git burn --commits 5 app.py     # which of the last 5 commits made it slow?
 git burn run app.py             # which lines are slow right now?
 git burn compare app.py         # did my edit really help?
 ```
+
+`--commits` draws the heatmap right in your terminal. Long files show only their big nodes there.
+It also writes a web page with every line, dollars and the replay above. Leave out the number for
+the last 3 commits.
+
+![The heatmap in the terminal: lines go down, commits go across](docs/terminal.png)
 
 ## Give it to your coding agent
 
@@ -69,18 +75,18 @@ Both print exactly the same.
 ```
 
 If the runs overlap, it says `NO CLEAR DIFFERENCE`, and if the output changed, it warns. The third
-tool, **history**, finds the commit that made something slow. All three run your program for real,
+tool, **commits**, finds the commit that made something slow. All three run your program for real,
 so agents should ask you first.
 
 ## Use the command you already use
 
 | | |
 |---|---|
-| **Python** | `git burn backfill 10 app.py` |
-| **TypeScript, JavaScript** | `git burn backfill 10 app.ts` or `node --your-flags app.js` |
-| **Go** | `git burn backfill 10 go run ./cmd/shop` |
-| **Go benchmarks** | `git burn backfill 10 go test -bench=. -benchtime=1000x ./shop` |
-| **Rust** | `git burn backfill 10 cargo run --bin shop` |
+| **Python** | `git burn --commits app.py` |
+| **TypeScript, JavaScript** | `git burn --commits app.ts` or `node --your-flags app.js` |
+| **Go** | `git burn --commits go run ./cmd/shop` |
+| **Go benchmarks** | `git burn --commits go test -bench=. -benchtime=1000x ./shop` |
+| **Rust** | `git burn --commits cargo run --bin shop` |
 
 ![The same heatmap for TypeScript, Go and Rust](docs/languages.png)
 
@@ -117,7 +123,7 @@ Chloe                   295 ms  29%  █████████
 
 ## Is it safe?
 
-**It really runs your program**: `backfill` once per commit, plus up to 8 times to check the biggest
+**It really runs your program**: `--commits` once per commit, plus up to 8 times to check the biggest
 rise, and `compare` 10 times. Anything it sends, deletes or charges happens each time. Both show you
 the command and ask first.
 
@@ -126,7 +132,7 @@ the command and ask first.
 - Nothing leaves your computer. No account, no telemetry.
 - Measurements live in `.git/burn`, so they cannot be committed by accident.
 
-Only use backfill on repos you trust: it runs their old code, just like `git bisect run`.
+Only use `--commits` on repos you trust: it runs their old code, just like `git bisect run`.
 
 ## How accurate is it?
 
@@ -151,7 +157,7 @@ Time that cannot be tied to a line is never spread over the others. It is shown 
 
 It measures CPU time, so waiting for a network, a database or a timer does not count. Each commit
 is measured once, so small differences in the heatmap are noise, and a busy computer adds more. Close
-other programs first. Before backfill names a commit as the biggest rise, it runs that commit and the
+other programs first. Before `--commits` names one as the biggest rise, it runs that commit and the
 one before it up to four more times each. For small differences, use `compare`.
 
 We also ran it on real projects: [Black](https://github.com/psf/black) (10 commits),
@@ -174,11 +180,12 @@ Lines are matched between commits by comparing the text, and `git blame` says wh
 ## More options
 
 ```sh
-git burn backfill 10 --file shop/orders.py app.py   # follow one file: only commits that changed it
-git burn backfill 10 --keep-script bench.py         # run today's bench.py on every commit
-git burn backfill 10 --bill 400 app.py              # start with a $400 monthly bill filled in
-git burn backfill 10 --mem app.py                   # memory too, much slower (Python)
-git burn map app.py                                 # heatmap of what was measured before
+git config --global burn.commits 10               # look at 10 commits instead of 3 every time
+git burn --commits --file shop/orders.py app.py   # follow one file: only commits that changed it
+git burn --commits --keep-script bench.py         # run today's bench.py on every commit
+git burn --commits --bill 400 app.py              # start with a $400 monthly bill filled in
+git burn --commits --mem app.py                   # memory too, much slower (Python)
+git burn map app.py                               # heatmap of what was measured before
 ```
 
 Options go before your program. Anything after it is passed on. No good program to run? Write a

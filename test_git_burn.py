@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import unittest
 
 TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "git-burn")
@@ -193,6 +194,60 @@ class GitBurnTest(RepoTest):
         self.assertEqual(len(costs), 3)
         self.assertGreater(costs[2], 0)
 
+    def test_how_many_commits_to_measure(self):
+        for number in range(5):
+            self.write("app.py", f"for n in range(300_000): n + {number}\n")
+
+        def measured(*arguments):
+            result = self.burn("--commits", *arguments)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return int(re.search(r"Web page with (\d+) commit", result.stdout)[1])
+        self.assertEqual(measured("--yes", "app.py", "7"), 3)
+        self.assertEqual(measured("2", "--yes", "app.py"), 2)
+        self.assertEqual(measured("--yes", "2", "app.py", "7"), 2)
+        self.shell("git", "config", "burn.commits", "4")
+        self.assertEqual(measured("--yes", "app.py"), 4)
+        self.assertEqual(measured("1", "--yes", "app.py"), 1)
+        self.shell("git", "config", "burn.commits", "lots")
+        self.assertIn("burn.commits is lots", self.burn("--commits", "--yes", "app.py").stderr)
+        self.assertIn("between 1 and", self.burn("--commits", "0", "--yes", "app.py").stderr)
+        self.assertIn("required", self.burn("--commits", "5").stderr)
+
+    def test_the_heatmap_in_the_terminal(self):
+        slow = "for n in range(900_000): n * n\n"
+        self.write("app.py", "a = 1\n" + slow)
+        self.write("app.py", "a = 1\nprint('" + "日本語" * 40 + "', end='')\n" + slow)
+        result = self.burn("app.py", "-commits", "2", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.split("\n")
+        start = lines.index(next(line for line in lines if line.startswith("app.py  ")))
+        rows = lines[start:start + 6]
+        self.assertRegex(rows[2], r"^    1 a = 1 +0 +0 $")
+        self.assertRegex(rows[3], r"^    2 print.*… +(0|\d ms) $")  # not in the first commit
+        self.assertRegex(rows[4], r"^    3 for n in range.*★ \d+ ms +★ \d+ ms $")
+        self.assertRegex(rows[5], r"^      Whole run +\d+ ms +\d+ ms $")
+        self.assertNotIn("\033", result.stdout)
+        environment = {**os.environ, "FORCE_COLOR": "1", "COLUMNS": "50", "COLORTERM": ""}
+        environment.pop("NO_COLOR", None)
+        colored = subprocess.run([sys.executable, TOOL, "map", "app.py"], cwd=self.folder.name,
+                                 env=environment, capture_output=True, text=True).stdout
+        self.assertIn("48;5;226m", colored)  # the highest heat
+        narrow = re.sub(r"\033\[[\d;]*m", "", colored).split("\n")
+        self.assertTrue(any("★" in line for line in narrow))
+        for line in narrow[1:7]:
+            wide = sum(unicodedata.east_asian_width(character) == "W" for character in line)
+            self.assertLessEqual(len(line) + wide, 50)
+
+    def test_a_long_file_shows_its_big_nodes(self):
+        filler = "".join(f"a{n} = {n}\n" for n in range(60))
+        self.write("app.py", filler + "for n in range(900_000): n * n\n" + filler)
+        result = self.burn("--commits", "--yes", "app.py")
+        self.assertRegex(result.stdout, r"   61 for n in range.*★")
+        self.assertIn("The 1 biggest of 121 lines.", result.stdout)
+        self.assertNotIn("a30 = 30", result.stdout)
+        self.assertIn("put --commits first",
+                      self.burn("app.py", "--commits", "5", "other.py").stderr)
+
     def test_a_rise_is_checked_before_it_is_announced(self):
         runs = os.path.join(self.folder.name, "runs")
         self.write("app.py", (
@@ -202,7 +257,7 @@ class GitBurnTest(RepoTest):
             "for n in range(4_000_000 if is_busy else 400_000):\n"
             "    n * n\n"))
         self.write("other.py", "# nothing to do with it\n")
-        result = self.burn("backfill", "2", "--yes", "app.py")
+        result = self.burn("--commits", "2", "--yes", "app.py")
         self.assertIn("No clear rise", result.stdout, result.stderr)
         self.assertNotIn("Biggest rise", result.stdout)
         self.assertIn(os.path.getsize(runs), range(4, 11))  # it stops once the two overlap
@@ -211,7 +266,7 @@ class GitBurnTest(RepoTest):
         self.assertLess(max(totals), 3 * min(totals))  # the slow run is not in the heatmap
         self.write("app.py", "for n in range(400_000): n * n\n")
         self.write("app.py", "for n in range(400_000): n * n\nfor n in range(900_000): n + n\n")
-        result = self.burn("backfill", "2", "--yes", "app.py")
+        result = self.burn("--commits", "2", "--yes", "app.py")
         self.assertIn("mostly app.py:2", result.stdout, result.stderr)
         worktrees = self.shell("git", "worktree", "list").stdout.strip().split("\n")
         self.assertEqual(len(worktrees), 1)
@@ -222,11 +277,11 @@ class GitBurnTest(RepoTest):
         self.assertEqual(self.burn("--version").stdout, f"git burn {version}\n")
 
 
-class BackfillTest(RepoTest):
+class CommitsTest(RepoTest):
     LOOP = "for n in range(500_000): n * n\n"
 
-    def backfill(self, *arguments):
-        return self.burn("backfill", *arguments)
+    def commits(self, *arguments):
+        return self.burn("--commits", *arguments)
 
     def assert_cleaned_up(self, before):
         self.assertEqual(self.state(), before)
@@ -235,7 +290,7 @@ class BackfillTest(RepoTest):
         self.assertEqual(os.listdir(self.temporary), [])
 
     def state(self):
-        """Everything backfill must not change: files, branch and staged edits."""
+        """Everything --commits must not change: files, branch and staged edits."""
         contents = {}
         for name in os.listdir(self.folder.name):
             if name != ".git" and not name.endswith(".burn.html"):
@@ -264,7 +319,7 @@ class BackfillTest(RepoTest):
         self.shell("git", "add", "staged.txt")
         self.write("work.py", "unfinished edit", commit=False)
         before = self.state()
-        result = self.backfill("3", "--yes", "--bill", "400", "work.py", "hello")
+        result = self.commits("3", "--yes", "--bill", "400", "work.py", "hello")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("uncommitted edits are not included", result.stdout)
         self.assertIn("work.py.burn.html", result.stdout)
@@ -283,7 +338,7 @@ class BackfillTest(RepoTest):
         self.write("work.py", self.LOOP + "raise ValueError('broken here')\n")
         self.write("work.py", self.LOOP + "print('fixed')\n")
         before = self.state()
-        result = self.backfill("10", "--yes", "work.py")
+        result = self.commits("10", "--yes", "work.py")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("skipped: work.py is not in this commit", result.stdout)
         self.assertIn("skipped: ValueError: broken here", result.stdout)
@@ -295,7 +350,7 @@ class BackfillTest(RepoTest):
         self.write("work.py", "open('local-data.txt')\n")
         self.write("local-data.txt", "not in git", commit=False)
         before = self.state()
-        result = self.backfill("1", "--yes", "work.py")
+        result = self.commits("1", "--yes", "work.py")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("FileNotFoundError", result.stdout)
         self.assertIn("no commit could be measured", result.stderr)
@@ -311,7 +366,7 @@ class BackfillTest(RepoTest):
         for stop_signal in (signal.SIGINT, signal.SIGTERM):
             with self.subTest(stop_signal):
                 process = subprocess.Popen(
-                    [sys.executable, TOOL, "backfill", "1", "--yes", "work.py"],
+                    [sys.executable, TOOL, "--commits", "1", "--yes", "work.py"],
                     cwd=self.folder.name, env={**os.environ, "TMPDIR": self.temporary},
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL, start_new_session=True,
@@ -335,7 +390,7 @@ class BackfillTest(RepoTest):
 
     def test_refuses_to_run_without_a_yes(self):
         self.write("work.py", "open('ran.txt', 'w')\n")
-        result = self.backfill("1", "work.py")
+        result = self.commits("1", "work.py")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("--yes", result.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.folder.name, ".git", "burn")))
@@ -344,7 +399,7 @@ class BackfillTest(RepoTest):
         # What `pip install -e` does: imports always find today's files.
         self.write("helper.py", self.LOOP)
         self.write("work.py", f"import sys\nsys.path.insert(0, {self.folder.name!r})\nimport helper\n")
-        result = self.backfill("1", "--yes", "work.py")
+        result = self.commits("1", "--yes", "work.py")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("loaded helper.py from your current checkout", result.stdout)
 
@@ -352,12 +407,12 @@ class BackfillTest(RepoTest):
         self.write("work.py", "print('start')\n")
         self.write("helper.py", self.LOOP)
         self.write("work.py", "import helper\n")
-        result = self.backfill("3", "--yes", "work.py")
+        result = self.commits("3", "--yes", "work.py")
         self.assertIn("Drawing helper.py, the most expensive file", result.stdout, result.stderr)
         costs = self.map_data("helper.py")["rows"][0]["cpu"]
         self.assertEqual(costs[:2], [None, 0])
         self.assertGreater(costs[2], 0)
-        self.assertEqual(self.backfill("1", "--yes", "--file", "work.py", "work.py").returncode, 0)
+        self.assertEqual(self.commits("1", "--yes", "--file", "work.py", "work.py").returncode, 0)
         self.assertEqual(self.map_data("work.py")["rows"][0]["code"], "import helper")
 
     def test_keeps_todays_script_and_follows_one_file(self):
@@ -370,10 +425,10 @@ class BackfillTest(RepoTest):
             "for n in range(300_000): n * n\n"
             "runpy.run_path('my lib.py')['work']()\n"), commit=False)
         before = self.state()
-        result = self.backfill("5", "--yes", "bench.py")
+        result = self.commits("5", "--yes", "bench.py")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("add --keep-script", result.stdout)
-        result = self.backfill("5", "--yes", "--keep-script", "--file", "my lib.py", "bench.py")
+        result = self.commits("5", "--yes", "--keep-script", "--file", "my lib.py", "bench.py")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         data = self.map_data("my lib.py")
         self.assertEqual(len(data["versions"]), 2)
@@ -392,7 +447,7 @@ class BackfillTest(RepoTest):
         os.chmod(hook, 0o755)
         self.write("work.py", "kept = bytearray(20 * 1024 * 1024)\n" + self.LOOP)
         before = self.state()
-        result = self.backfill("1", "--mem", "--yes", "-m", "work")
+        result = self.commits("1", "--mem", "--yes", "-m", "work")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         rows = self.map_data("work.py")["rows"]
         self.assertAlmostEqual(rows[0]["mem"][0] / 1024 / 1024, 20, delta=0.5)
@@ -403,7 +458,7 @@ class BackfillTest(RepoTest):
         os.mkdir(os.path.join(self.folder.name, "app"))
         self.write("app/data.txt", "data")
         self.write("app/work.py", "open('data.txt')\n" + self.LOOP)
-        result = subprocess.run([sys.executable, TOOL, "backfill", "1", "--yes", "work.py"],
+        result = subprocess.run([sys.executable, TOOL, "--commits", "1", "--yes", "work.py"],
                                 cwd=os.path.join(self.folder.name, "app"),
                                 capture_output=True, text=True, stdin=subprocess.DEVNULL)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -536,7 +591,7 @@ class OtherLanguagesTest(RepoTest):
         self.assertGreater(self.share("shop.ts", 5), 0.95)
 
     @needs("node")
-    def test_backfill_node_leaves_installed_packages_alone(self):
+    def test_commits_with_node_leaves_installed_packages_alone(self):
         self.write_shop_js()
         self.commit("Slow")
         self.write("shop.js", self.SHOP_JS.replace("spin(600)", "spin(6)"))
@@ -544,7 +599,7 @@ class OtherLanguagesTest(RepoTest):
         self.write("shop.js", "require('fs').rmSync('node_modules', { recursive: true });\n"
                               + self.SHOP_JS)
         self.commit("Deletes its packages")
-        result = self.burn("backfill", "3", "--yes", "node", "shop.js")
+        result = self.burn("--commits", "3", "--yes", "node", "shop.js")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("skipped: Error: Cannot find module 'slowlib'", result.stdout)
         with open(os.path.join(self.folder.name, "node_modules/slowlib/index.js")) as source:
@@ -585,7 +640,7 @@ class OtherLanguagesTest(RepoTest):
         self.commit("Sort less")
         result = self.burn("run", "go", "run", ".", "one", "two")
         self.assertEqual(result.returncode, 2, result.stderr)
-        result = self.burn("backfill", "2", "--yes", "go", "run", ".")
+        result = self.burn("--commits", "2", "--yes", "go", "run", ".")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.shell("git", "status", "--porcelain").stdout,
                          "?? main.go.burn.html\n")
@@ -657,9 +712,9 @@ class OtherLanguagesTest(RepoTest):
 
 
 class SafetyTest(RepoTest):
-    """Backfill must run the commit's code, and must not change anything of the user's."""
+    """--commits must run the commit's code, and must not change anything of the user's."""
 
-    COMMAND = ["backfill", "2", "--yes"]
+    COMMAND = ["--commits", "2", "--yes"]
 
     def commit(self, message):
         self.shell("git", "add", ".")
@@ -680,7 +735,7 @@ class SafetyTest(RepoTest):
             return source.read().split()
 
     def without_checks(self, seen, count):
-        """Backfill runs two neighbours again, swapping turns, if one looked more expensive."""
+        """--commits runs two neighbours again, swapping turns, if one looked more expensive."""
         first, checks = seen[:count], seen[count:]
         if checks:
             turns = [[old, new, new, old] * 2 for old, new in zip(first, first[1:])]
@@ -729,8 +784,8 @@ class SafetyTest(RepoTest):
             "for n in range(500_000): n * n\n"
             "if len(sys.argv) > 1: os._exit(0)\n"))
         self.commit("One")
-        self.assertEqual(self.burn("backfill", "1", "--yes", "app.py").returncode, 0)
-        result = self.burn("backfill", "1", "--yes", "app.py", "quit")
+        self.assertEqual(self.burn("--commits", "1", "--yes", "app.py").returncode, 0)
+        result = self.burn("--commits", "1", "--yes", "app.py", "quit")
         self.assertIn("it ended before it could be measured", result.stdout)
         self.assertNotEqual(result.returncode, 0)
 
@@ -740,7 +795,7 @@ class SafetyTest(RepoTest):
             "for n in range(300_000): n * n\n"
             "open(os.path.join(os.environ['PWD'], 'written.txt'), 'w')\n"))
         self.commit("One")
-        result = self.burn("backfill", "1", "--yes", "app.py")
+        result = self.burn("--commits", "1", "--yes", "app.py")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.folder.name, "written.txt")))
 
@@ -749,7 +804,7 @@ class SafetyTest(RepoTest):
         self.write("app.py", "import shop\nfor n in range(300_000): n * n\n")
         self.commit("One")
         result = subprocess.run(
-            [sys.executable, TOOL, "backfill", "1", "--yes", "app.py"], cwd=self.folder.name,
+            [sys.executable, TOOL, "--commits", "1", "--yes", "app.py"], cwd=self.folder.name,
             capture_output=True, text=True,
             env={**os.environ, "PYTHONPATH": os.path.join(self.folder.name, "vendor")})
         self.assertIn("from your current checkout", result.stdout)
@@ -795,7 +850,7 @@ class SafetyTest(RepoTest):
             self.commit(name)
         self.write("src/main.rs", program("edited"))
         manifest = os.path.join(self.folder.name, "Cargo.toml")
-        result = self.burn("backfill", "3", "--yes", "cargo", "run", "--manifest-path", manifest)
+        result = self.burn("--commits", "3", "--yes", "cargo", "run", "--manifest-path", manifest)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         result = self.burn("run", "cargo", "run")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -863,7 +918,7 @@ class CompareTest(RepoTest):
         for command in (["app.py"], ["python", "app.py"]):
             result = self.burn("run", *command)
             self.assertEqual(result.returncode, 0, result.stderr)
-        result = self.burn("backfill", "1", "--yes", "python3", "app.py")
+        result = self.burn("--commits", "1", "--yes", "python3", "app.py")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
@@ -912,7 +967,7 @@ class McpTest(RepoTest):
         self.send({"method": "notifications/initialized"})
         self.assertEqual(self.ask("ping")["result"], {})
         tools = self.ask("tools/list")["result"]["tools"]
-        self.assertEqual([tool["name"] for tool in tools], ["measure", "compare", "history"])
+        self.assertEqual([tool["name"] for tool in tools], ["measure", "compare", "commits"])
 
     def test_newer_clients_name_the_version_every_time(self):
         found = self.ask("server/discover", {"_meta": self.MODERN})["result"]
@@ -955,7 +1010,7 @@ class McpTest(RepoTest):
         self.assertFalse(result["isError"], result)
         first_line = result["content"][0]["text"].split("\n")[1]
         self.assertIn("shop.py:3", first_line)
-        result = self.call("history", command=["shop.py"], commits=2)
+        result = self.call("commits", command=["shop.py"], commits=2)
         self.assertIn("mostly shop.py:3", result["content"][0]["text"])
         self.write("shop.py", FAST_SHOP, commit=False)
         result = self.call("compare", command=["shop.py"], runs=5)
@@ -974,7 +1029,7 @@ class McpTest(RepoTest):
         self.assertIn("Stopped after 1 seconds", result["content"][0]["text"])
         self.assert_stopped(heartbeat)
         self.send({"id": 7, "method": "tools/call", "params": {
-            "name": "history", "arguments": {"command": ["app.py"]},
+            "name": "commits", "arguments": {"command": ["app.py"]},
             "_meta": {"progressToken": "p"}}})
         progress = self.receive()
         self.assertEqual(progress["method"], "notifications/progress")

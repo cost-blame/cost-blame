@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds a throwaway repo with invented authors, then measures its four commits with backfill.
+# Builds a throwaway repo with invented authors, then measures its four commits.
 # Add --mem to measure memory too, which takes about a minute.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
@@ -99,6 +99,6 @@ save "Chloe" "Sign every order"
 sed -i.bak -e 's/    vips = \[\]/    vips = set()/' -e 's/vips.append(/vips.add(/' shop.py
 save "Ana" "Use a set for VIPs"
 
-git burn backfill 4 --yes --bill 400 "$@" shop.py
+git burn --commits 4 --yes --bill 400 "$@" shop.py
 echo
 git burn top --dollars --bill 400

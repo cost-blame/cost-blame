@@ -26,6 +26,6 @@ request. If your change is about a case it does not cover, add that case. Most o
 
 A language needs one function that runs the program and calls `reader.charge(calls, seconds)`
 for each sample, where `calls` is the stack as `[(filename, line)]`, innermost first. Look at
-`measure_go`: it is the shortest. Backfill, the heatmap, replay and dollars then work by themselves.
+`measure_go`: it is the shortest. `--commits`, the heatmap, replay and dollars then work by themselves.
 
 Good candidates: Ruby, Java and Kotlin, C and C++ (the Rust sampler should mostly work), PHP.

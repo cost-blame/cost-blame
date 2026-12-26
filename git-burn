@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """git burn: git blame, but for what each line costs to run.
 
-  git burn backfill 10 app.py [args]   measure the last 10 commits, draw the heatmap
+  git burn --commits app.py [args]     measure the last 3 commits, draw the heatmap
+  git burn --commits 10 app.py [args]  the same for 10 commits
   git burn run app.py [args...]        measure CPU time while the script runs
   git burn compare app.py [args]       did my edit help? compares with the last commit
   git burn run --mem app.py [args...]  measure memory instead (Python only)
@@ -10,7 +11,7 @@
   git burn app.py --mem                memory per line
   git burn app.py --dollars --bill 400 split a $400 monthly bill across lines
   git burn top [--mem | --dollars --bill 400]   leaderboard by author
-  git burn map app.py [--bill 400]     heatmap: lines down, versions across (HTML)
+  git burn map app.py [--bill 400]     heatmap of what was measured before
   git burn mcp                         lets coding agents use all this (an MCP server)
 """
 import argparse
@@ -34,6 +35,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import tracemalloc
 import urllib.parse
 from collections import defaultdict
@@ -49,6 +51,9 @@ MEMORY_GROWTH_BEFORE_SNAPSHOT = 1.05
 MEMORY_STACK_DEPTH = 25
 MISSED_PEAK_SHARE = 0.8
 VERSIONS_KEPT = 100
+COMMITS_BY_DEFAULT = 3
+COMMITS_SETTING = "burn.commits"
+COMMITS_WORDS = ("--commits", "-commits", "commits")
 RESULT_FILE = "result.json"
 LINES_AFTER_RUN = 5
 MOST_LINES_REPORTED = 50
@@ -58,6 +63,17 @@ SECONDS_BETWEEN_REPORTS = 3
 FEWEST_RUNS_TO_COMPARE = 5  # with 3, two equal programs look different 1 time in 10
 SMALLEST_REAL_CHANGE = 0.03
 RUNS_TO_CHECK_A_RISE = 4
+RAMP = [  # low to high, the same in the terminal and on the page
+    "#2d0f45", "#46216a", "#443983", "#3b528b", "#31688e",
+    "#28788e", "#21918c", "#22a884", "#35b779", "#6ccd5a",
+    "#a5db36", "#d2e21b", "#fde725",
+]
+MOST_LINES_SHOWN_WHOLE = 40  # in the terminal; longer files show only their big nodes
+MOST_BIG_NODES = 15
+# The nearest of the 256 colors that every terminal has, picked so that no two are alike.
+RAMP_256 = [17, 54, 55, 61, 25, 31, 30, 36, 35, 77, 112, 148, 226]
+CELL_WIDTH = 10
+NARROWEST_CODE = 20
 SHORT_GO_RUN = 0.5  # seconds: fewer than 50 samples
 SKIPPED_FOLDERS = {"site-packages", "dist-packages", ".venv", "venv", "node_modules", "vendor", ".git"}
 
@@ -85,7 +101,7 @@ def repo_root():
 
 def profile_path(kind):
     # Lives inside .git, so it can never be committed by accident. The common folder is
-    # shared by all worktrees, so results outlive the temporary ones backfill makes.
+    # shared by all worktrees, so results outlive the temporary ones --commits makes.
     git_folder = os.path.abspath(git("rev-parse", "--git-common-dir").strip())
     return os.path.join(git_folder, "burn", f"{kind}.json")
 
@@ -470,11 +486,11 @@ def command_run(arguments):
     parser = argparse.ArgumentParser(prog="git burn run")
     parser.add_argument("--mem", action="store_true", help="measure memory, not CPU")
     parser.add_argument("-m", dest="module", action="store_true", help="run a module")
-    # Set by backfill: the user's own checkout, which this run must not load code from.
-    parser.add_argument("--backfill-from", help=argparse.SUPPRESS)
-    # Set by backfill: a temporary folder it removes afterwards, even if this run is killed.
+    # Set by --commits: the user's own checkout, which this run must not load code from.
+    parser.add_argument("--copy-of", help=argparse.SUPPRESS)
+    # Set by --commits: a temporary folder it removes afterwards, even if this run is killed.
     parser.add_argument("--scratch", help=argparse.SUPPRESS)
-    # Set by backfill --keep-script: the script is not part of the commit being measured.
+    # Set by --commits --keep-script: the script is not part of the commit being measured.
     parser.add_argument("--hide-script", action="store_true", help=argparse.SUPPRESS)
     # Set by git burn itself, after it chose which Python to use.
     parser.add_argument("--python-chosen", action="store_true", help=argparse.SUPPRESS)
@@ -510,7 +526,7 @@ def command_run(arguments):
 
     # Read before the script runs, in case it edits files or commits.
     version = current_version(paths.root)
-    if options.backfill_from:
+    if options.copy_of:
         # A fresh checkout can look edited, for example because of line-ending settings.
         version["dirty"] = False
 
@@ -528,10 +544,10 @@ def command_run(arguments):
         raise
     finally:
         meter.stop()
-        if options.backfill_from and succeeded:
-            refuse_code_from(options.backfill_from)
-        # Backfill leaves out failed runs: half a run would look like a cheap commit.
-        if succeeded or not options.backfill_from:
+        if options.copy_of and succeeded:
+            refuse_code_from(options.copy_of)
+        # --commits leaves out failed runs: half a run would look like a cheap commit.
+        if succeeded or not options.copy_of:
             if options.hide_script:
                 # Its line numbers are today's, so they must not be matched to old code.
                 meter.cost_by_line = {
@@ -678,8 +694,8 @@ class ProfileReader:
         self.cost_by_line = defaultdict(float)
         self.total = 0.0
         self.source_files = set()  # every file whose code ran, wherever it is
-        self.checkout = None  # during backfill: the user's own files, which must not be run
-        self.scratch = None  # during backfill: a folder shared by all its runs
+        self.checkout = None  # during --commits: the user's own files, which must not be run
+        self.scratch = None  # during --commits: a folder shared by all its runs
 
     def charge(self, calls, seconds):
         """Bills the innermost line of the repo. calls: [(filename, line)], innermost first."""
@@ -697,7 +713,7 @@ def run_other_language(language, options, paths, destination, history_path):
     if options.module:
         fail("-m only works with Python")
     version = current_version(paths.root)
-    if options.backfill_from:
+    if options.copy_of:
         version["dirty"] = False
     script = script_among(options.target, options.target_arguments)
     script_path = None
@@ -707,17 +723,17 @@ def run_other_language(language, options, paths, destination, history_path):
         script_path = paths.lookup(os.path.realpath(script))
     reader = ProfileReader(paths)
     measure = {"node": measure_node, "go": measure_go, "rust": measure_rust}[language]
-    reader.checkout = options.backfill_from
+    reader.checkout = options.copy_of
     reader.scratch = options.scratch
     folder = os.path.realpath(tempfile.mkdtemp(prefix="git-burn-run-", dir=options.scratch))
     try:
         exit_code = measure(options.target, options.target_arguments, reader, folder)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
-    if options.backfill_from:
+    if options.copy_of:
         if exit_code != 0:
             sys.exit(exit_code)
-        refuse_files_from(options.backfill_from, reader.source_files)
+        refuse_files_from(options.copy_of, reader.source_files)
     if options.hide_script:
         reader.cost_by_line = {
             (path, line): cost for (path, line), cost in reader.cost_by_line.items()
@@ -1813,7 +1829,7 @@ def rust_target_folder(workspace, scratch):
     """Cargo decides what to rebuild by comparing file times. If two copies of a project shared
     a folder, it could run the code of the other one, so every copy gets its own."""
     if scratch:
-        # Backfill's copies can share: each is made after the last build, so it always is newer.
+        # The copies made for --commits can share: each is made after the last build, so it always is newer.
         return os.path.join(scratch, "cargo-target")
     name = hashlib.sha256(os.path.realpath(workspace).encode()).hexdigest()[:16]
     return os.path.join(os.path.dirname(profile_path("cpu")), "cargo-target", name)
@@ -1996,7 +2012,7 @@ def save_profile(meter, root, destination, history_path, kind, version, script_p
     save_to_history(history_path, kind, version, meter.total, files, root)
     result = summarize(meter, root, files)
     if scratch:
-        # Tells backfill that this very run was measured, and not some earlier one.
+        # Tells --commits that this very run was measured, and not some earlier one.
         write_json(os.path.join(scratch, RESULT_FILE), result)
     measured = format_cost(meter.total, meter.unit) + missed_peak_note(meter.missed_peak)
     print(f"\ngit burn: measured {measured} across {len(files)} file(s)", file=sys.stderr)
@@ -2175,7 +2191,7 @@ def command_show(arguments):
 
     scale, unit = scale_for(options, profile)
     owners = blame(root, path)
-    use_color = sys.stdout.isatty() or "FORCE_COLOR" in os.environ
+    use_color = wants_color()
     file_total = 0.0
     with open(full_path, encoding="utf-8", errors="replace") as source:
         code_lines = split_lines(source.read())
@@ -2318,11 +2334,13 @@ def command_map(arguments):
     if not versions:
         fail(f"{path} has not been measured yet. Run: git burn run your_script.py")
     output_path = options.output or os.path.basename(path) + ".burn.html"
-    write_map(root, path, versions, options.bill, output_path)
-    print(f"Wrote {output_path}: {len(versions)} version(s) of {path}")
+    data = map_data(root, path, versions, options.bill)
+    write_map(data, output_path)
+    print_map(data)
+    print(f"\nWrote {output_path}: {len(versions)} version(s) of {path}")
 
 
-def write_map(root, path, versions, bill, output_path):
+def map_data(root, path, versions, bill):
     rows = align_versions(versions)
     owners_by_version = [blame(root, path, version["commit"] or None) for version in versions]
     for row in rows:
@@ -2343,18 +2361,169 @@ def write_map(root, path, versions, bill, output_path):
     columns = []
     for version in versions:
         columns.append({key: version[key] for key in ("label", "subject", "author", "total")})
-    data = {"path": path, "bill": bill, "versions": columns, "rows": rows}
+    return {"path": path, "bill": bill, "versions": columns, "rows": rows}
+
+
+def write_map(data, output_path):
     embedded = json.dumps(data).replace("<", "\\u003c")
     with open(output_path, "w", encoding="utf-8") as output:
-        output.write(MAP_PAGE.replace("__DATA__", embedded))
+        output.write(MAP_PAGE.replace("__RAMP__", json.dumps(RAMP)).replace("__DATA__", embedded))
 
 
-def command_backfill(arguments):
+def print_map(data):
+    """Draws the heatmap in the terminal: lines go down, commits go across."""
+    width = min(shutil.get_terminal_size((100, 24)).columns, 160)
+    kinds = [kind for kind in ("cpu", "mem")
+             if any(kind in version["total"] for version in data["versions"])]
+    for kind in kinds:
+        print("\n" + "\n".join(terminal_map(data, kind, width, wants_color())))
+
+
+def wants_color():
+    if "NO_COLOR" in os.environ:
+        return False
+    return sys.stdout.isatty() or "FORCE_COLOR" in os.environ
+
+
+def terminal_map(data, kind, width, use_color):
+    """Returns the heatmap of one kind of cost as lines of text."""
+    room = (width - 7 - NARROWEST_CODE) // (CELL_WIDTH + 1)
+    first = max(0, len(data["versions"]) - max(1, room))  # the newest commits matter most
+    versions = data["versions"][first:]
+    unit = "bytes" if kind == "mem" else "seconds"
+    rate = 1.0
+    if kind == "cpu" and data["bill"]:
+        # As on the page: the bill belongs to the version before the latest.
+        base_total = data["versions"][max(0, len(data["versions"]) - 2)]["total"].get("cpu")
+        if base_total:
+            rate, unit = data["bill"] / base_total, "dollars"
+    totals = [version["total"].get(kind) for version in versions]
+    rows = [(row, row[kind][first:]) for row in data["rows"]
+            if any(number is not None for number in row[kind][first:])]
+    columns = range(len(versions))
+    heaviest = [max([costs[at] or 0 for _, costs in rows], default=0) for at in columns]
+    highest = max([*heaviest, 1e-9])
+
+    shown = list(range(len(rows)))
+    if len(rows) > MOST_LINES_SHOWN_WHOLE:
+        sizes = {index: size_of_node(costs, totals, heaviest)
+                 for index, (_, costs) in enumerate(rows)}
+        big = sorted((index for index in sizes if sizes[index] > 0), key=lambda n: -sizes[n])
+        shown = sorted(big[:MOST_BIG_NODES])
+
+    code_width = width - 7 - len(versions) * (CELL_WIDTH + 1)
+    code_width = min(code_width, max([text_width(code_text(rows[index][0]["code"]))
+                                      for index in shown], default=0) + 1)
+    code_width = max(code_width, NARROWEST_CODE)
+    labels = " ".join(cell(version["label"]) for version in versions)
+    authors = " ".join(cell(version["author"]) for version in versions)
+    title = "Memory" if kind == "mem" else "Dollars a month" if unit == "dollars" else "CPU time"
+    lines = [fit(data["path"], code_width + 6) + " " + labels,
+             fit(title, code_width + 6) + " " + dim(authors, use_color)]
+    previous = -1
+    for index in shown:
+        if index != previous + 1:
+            lines.append(dim("    ⋮", use_color))
+        previous = index
+        row, costs = rows[index]
+        number = "-" if row["number"] is None else str(row["number"])
+        code = fit(code_text(row["code"]), code_width)
+        cells = []
+        for at in columns:
+            if costs[at] is None:
+                cells.append(" " * CELL_WIDTH)  # not in that commit
+                continue
+            text = short_cost(costs[at] * rate, unit) if costs[at] > 0 else "0"
+            if costs[at] > 0 and costs[at] == heaviest[at]:
+                text = "★ " + text
+            cells.append(paint(cell(text), costs[at] / highest, use_color))
+        is_removed = row["number"] is None
+        lines.append(f"{dim(f'{number:>5}', use_color)} "
+                     f"{dim(code, use_color) if is_removed else code} {' '.join(cells)}")
+    if shown and shown[-1] != len(rows) - 1:
+        lines.append(dim("    ⋮", use_color))
+
+    def summary_row(name, costs):
+        texts = ["-" if cost is None else short_cost(cost * rate, unit) for cost in costs]
+        return fit("      " + name, code_width + 6) + " " + " ".join(cell(text) for text in texts)
+    elsewhere = [None if totals[at] is None else
+                 max(0, totals[at] - sum(costs[at] or 0 for _, costs in rows)) for at in columns]
+    if any(cost is not None and cost > 0.05 * totals[at] for at, cost in enumerate(elsewhere)):
+        lines.append(dim(summary_row("Not on a line of this file", elsewhere), use_color))
+    lines.append(summary_row("Whole run", totals))
+    notes = []
+    if len(shown) < len(rows):
+        notes.append(f"The {len(shown)} biggest of {len(rows):,} lines.")
+    if first > 0:
+        notes.append(f"The newest {len(versions)} of {len(data['versions'])} commits.")
+    if notes:
+        lines.append(dim(" ".join([*notes, "The web page has all of them."]), use_color))
+    return lines
+
+
+def cell(text):
+    return fit(text, CELL_WIDTH - 1, "right") + " "
+
+
+def short_cost(cost, unit):
+    return f"${cost:,.0f}" if unit == "dollars" and cost >= 100 else format_cost(cost, unit)
+
+
+def size_of_node(costs, totals, heaviest):
+    """The biggest share of a run this line took, or 0 if it was never big. As Focus on the page."""
+    size = 0
+    for cost, total, top in zip(costs, totals, heaviest):
+        if cost and (cost >= 0.05 * total or (cost >= 0.01 * total and cost >= 0.25 * top)):
+            size = max(size, cost / total)
+    return size
+
+
+def code_text(code):
+    return printable(code.expandtabs(4).rstrip())
+
+
+def text_width(text):
+    return sum(2 if unicodedata.east_asian_width(character) in "WF" else 1 for character in text)
+
+
+def fit(text, width, side="left"):
+    """Cuts or fills text so that it takes exactly this many places in the terminal."""
+    text = printable(text)
+    if text_width(text) > width:
+        while text_width(text) > width - 1:
+            text = text[:-1]
+        text += "…"
+    filling = " " * (width - text_width(text))
+    return filling + text if side == "right" else text + filling
+
+
+def dim(text, use_color):
+    return f"\033[2m{text}\033[0m" if use_color else text
+
+
+def paint(text, share_of_highest, use_color):
+    """Puts text on its heat color. Not every terminal knows more than 256 colors."""
+    if not use_color:
+        return text
+    # The square root keeps small costs distinguishable from zero, as on the page.
+    position = round(share_of_highest ** 0.5 * (len(RAMP) - 1))
+    color = RAMP[position]
+    red, green, blue = (int(color[start:start + 2], 16) for start in (1, 3, 5))
+    is_light = 0.3 * red + 0.59 * green + 0.11 * blue > 120
+    ink = "30" if is_light else "97"
+    if os.environ.get("COLORTERM") in ("truecolor", "24bit"):
+        background = f"48;2;{red};{green};{blue}"
+    else:
+        background = f"48;5;{RAMP_256[position]}"
+    return f"\033[{ink};{background}m{text}\033[0m"
+
+
+def command_commits(arguments):
     parser = argparse.ArgumentParser(
-        prog="git burn backfill",
-        description="Measures the last COUNT commits and writes a heatmap. "
-                    "Options go before the script; anything after it is passed to the script.")
-    parser.add_argument("count", type=int, help="how many commits to measure")
+        prog="git burn --commits", usage="git burn --commits [COUNT] [options] program ...",
+        description=f"Measures the last COUNT commits (default: {COMMITS_BY_DEFAULT}) and writes a "
+                    "heatmap. Options go before the program; anything after it is passed to it. "
+                    f"To change the default: git config --global {COMMITS_SETTING} 10")
     parser.add_argument("--mem", action="store_true", help="also measure memory (much slower)")
     parser.add_argument("--yes", action="store_true", help="do not ask before running")
     parser.add_argument("--bill", type=float, help="monthly bill for the version before the latest")
@@ -2366,8 +2535,8 @@ def command_backfill(arguments):
     parser.add_argument("-m", dest="module", action="store_true", help="run a module")
     parser.add_argument("target")
     parser.add_argument("target_arguments", nargs=argparse.REMAINDER)
-    options = parser.parse_args(arguments)
-    if not 1 <= options.count <= VERSIONS_KEPT:
+    options = parse_optional_count(parser, arguments)
+    if options.count is not None and not 1 <= options.count <= VERSIONS_KEPT:
         parser.error(f"count must be between 1 and {VERSIONS_KEPT}")
     python = choose_python(options) or sys.executable
     if options.keep_script and options.module:
@@ -2390,8 +2559,8 @@ def command_backfill(arguments):
         fail(f"no such script: {script}")
     if options.keep_script and file_to_draw == script_path:
         fail("--keep-script runs the same script every time, so there is no history to draw")
-    commits = recent_commits(root, options.count, file_to_draw)
-    confirm_backfill(options, root, commits)
+    commits = recent_commits(root, options.count or usual_commit_count(root), file_to_draw)
+    confirm_commits(options, root, commits)
 
     clean_up_when_stopped()
 
@@ -2452,12 +2621,14 @@ def command_backfill(arguments):
         fail(f"{file_to_draw} is not in any measured commit")
     output_path = os.path.abspath(
         options.output or os.path.basename(file_to_draw) + ".burn.html")
-    write_map(root, file_to_draw, versions, options.bill, output_path)
+    data = map_data(root, file_to_draw, versions, options.bill)
+    write_map(data, output_path)
     if file_to_draw != script_path and not options.file:
         print(f"\nDrawing {file_to_draw}, the most expensive file. Use --file to pick another.")
+    print_map(data)
     if biggest_rise:
         print("\n" + biggest_rise)
-    print(f"\nHeatmap of {len(measured)} commit(s): {output_path}")
+    print(f"\nWeb page with {len(measured)} commit(s): {output_path}")
 
 
 def cpu_entries(commits):
@@ -2559,6 +2730,28 @@ def path_in_repo(root, filename):
     return os.path.relpath(full_path, root)
 
 
+def parse_optional_count(parser, arguments):
+    """Reads [COUNT] program ..., where the first word is only a count if it is a number."""
+    options = parser.parse_args(arguments)
+    count = None
+    if options.target.isdecimal():
+        count = int(options.target)
+        position = len(arguments) - len(options.target_arguments) - 1
+        options = parser.parse_args(arguments[:position] + arguments[position + 1:])
+    options.count = count
+    return options
+
+
+def usual_commit_count(root):
+    setting = git("-C", root, "config", "--get", COMMITS_SETTING, check=False).strip()
+    if not setting:
+        return COMMITS_BY_DEFAULT
+    if not setting.isdecimal() or not 1 <= int(setting) <= VERSIONS_KEPT:
+        fail(f"the git setting {COMMITS_SETTING} is {printable(setting)}, but must be a number "
+             f"between 1 and {VERSIONS_KEPT}")
+    return int(setting)
+
+
 def recent_commits(root, count, changed_file):
     """Returns [(commit, subject)], oldest first, following the main line through merges."""
     only_file = [f":(top,literal){changed_file}"] if changed_file else []
@@ -2570,7 +2763,7 @@ def recent_commits(root, count, changed_file):
     return commits[::-1]
 
 
-def confirm_backfill(options, root, commits):
+def confirm_commits(options, root, commits):
     runs = len(commits) * (2 if options.mem else 1)
     module_flag = ["-m"] if options.module else []
     command = shlex.join([*module_flag, options.target, *options.target_arguments])
@@ -2580,6 +2773,8 @@ def confirm_backfill(options, root, commits):
     print(f"This runs your program {runs} time(s) across the {which}:\n\n"
           f"  {command}\n\n"
           "Every run is real. Anything it sends, deletes or writes elsewhere happens each time.")
+    if options.count is None:
+        print("For more commits, say how many: git burn --commits 10 ...")
     if len(commits) > 1:
         print(f"If a commit looks more expensive, up to {2 * RUNS_TO_CHECK_A_RISE} more runs check "
               "whether it really is.")
@@ -2630,7 +2825,7 @@ def measure_commit(root, commit, language, python, script, script_path, options,
 
 def command_for_copy(python, root, scratch, kind, options, command_words):
     command = [python, os.path.realpath(__file__), "run", "--python-chosen",
-               "--backfill-from", root, "--scratch", scratch]
+               "--copy-of", root, "--scratch", scratch]
     if kind == "mem":
         command.append("--mem")
     if options.keep_script:
@@ -2912,7 +3107,7 @@ def command_compare(arguments):
             fail(f"cannot run {commit[:7]}: {problem}")
         run = [python, os.path.realpath(__file__), "run", "--python-chosen", "--scratch", session]
         plans = {
-            "before": ([*run, "--backfill-from", root, *module_flag, *command_words], start_folder),
+            "before": ([*run, "--copy-of", root, *module_flag, *command_words], start_folder),
             "now": ([*run, *module_flag, options.target, *options.target_arguments], os.getcwd())}
         for turn in range(options.runs):
             print(f"[{turn + 1}/{options.runs}]", end=" ", flush=True)
@@ -3018,15 +3213,16 @@ MCP_TOOLS = [
              "runs": {"type": "integer", "minimum": FEWEST_RUNS_TO_COMPARE, "maximum": 50, "default": 5,
                       "description": "Runs of each version. More runs can tell smaller differences."},
              "timeout_seconds": TIMEOUT_SCHEMA}}},
-    {"name": "history", "title": "Find the commit that made it slow",
+    {"name": "commits", "title": "Find the commit that made it slow",
      "description": "Runs a program at each of the last commits, says which commit and line made it "
                     "most expensive, and writes a heatmap that the user can open in a browser.",
      "inputSchema": {
          "type": "object", "required": ["command"], "additionalProperties": False,
          "properties": {
              "command": COMMAND_SCHEMA, "directory": DIRECTORY_SCHEMA,
-             "commits": {"type": "integer", "minimum": 2, "maximum": VERSIONS_KEPT, "default": 10,
-                         "description": "How many commits to go back."},
+             "commits": {"type": "integer", "minimum": 2, "maximum": VERSIONS_KEPT,
+                         "description": f"How many commits to go back. Default: "
+                                        f"{COMMITS_BY_DEFAULT}, or the user's own setting."},
              "use_current_script": {
                  "type": "boolean", "default": False,
                  "description": "Run today's copy of the script on every commit. Use it for a "
@@ -3252,7 +3448,7 @@ class ToolCall:
                 return self.measure(directory)
             if self.name == "compare":
                 return self.compare(directory)
-            return self.history(directory)
+            return self.commits(directory)
 
     def measure(self, directory):
         memory_flag = ["--mem"] if self.arguments["memory"] else []
@@ -3276,7 +3472,7 @@ class ToolCall:
             ["compare", "--yes", f"--runs={self.arguments['runs']}",
              f"--with={self.arguments['commit']}", *self.arguments["command"]], directory)
 
-    def history(self, directory):
+    def commits(self, directory):
         # Not in the user's folder, as nobody asked for a new file there.
         located = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
                                  cwd=directory, capture_output=True, encoding="utf-8")
@@ -3285,9 +3481,10 @@ class ToolCall:
         burn_folder = os.path.join(located.stdout.strip(), "burn")
         os.makedirs(burn_folder, exist_ok=True)
         keep_flag = ["--keep-script"] if self.arguments["use_current_script"] else []
+        count = [str(self.arguments["commits"])] if "commits" in self.arguments else []
         return self.git_burn(
-            ["backfill", "--yes", *keep_flag, "-o", os.path.join(burn_folder, "heatmap.html"),
-             str(self.arguments["commits"]), *self.arguments["command"]], directory)
+            ["--commits", *count, "--yes", *keep_flag,
+             "-o", os.path.join(burn_folder, "heatmap.html"), *self.arguments["command"]], directory)
 
     def git_burn(self, arguments, directory):
         """Runs a git burn command and returns what it printed."""
@@ -3449,7 +3646,7 @@ table.replay{width:100%}
 <div id="tip" hidden></div>
 <script>
 const DATA = __DATA__;
-const RAMP = ["#2d0f45","#46216a","#443983","#3b528b","#31688e","#28788e","#21918c","#22a884","#35b779","#6ccd5a","#a5db36","#d2e21b","#fde725"];
+const RAMP = __RAMP__;
 const ELSEWHERE = "Not on a line of this file: other files, starting up, or work the language does by itself, such as clearing memory.";
 const byId = (id) => document.getElementById(id);
 const versions = DATA.versions, last = versions.length - 1, base = Math.max(0, last - 1);
@@ -3771,6 +3968,16 @@ setReplaying(false);
 '''
 
 
+def move_commits_first(arguments):
+    """Turns `app.py --commits 5 --yes` into `5 --yes app.py`."""
+    position = next(n for n, word in enumerate(arguments) if word in COMMITS_WORDS[:2])
+    program, options = arguments[:position], arguments[position + 1:]
+    is_only_options = all(word.startswith("-") for word in options[1:])
+    if options and not is_only_options:
+        fail("put --commits first: git burn --commits 5 [options] program ...")
+    return options + program
+
+
 def main():
     arguments = sys.argv[1:]
     if not arguments or arguments[0] in ("-h", "--help", "help"):
@@ -3781,14 +3988,16 @@ def main():
         command_run(arguments[1:])
     elif arguments[0] == "top":
         command_top(arguments[1:])
-    elif arguments[0] == "backfill":
-        command_backfill(arguments[1:])
+    elif arguments[0] in COMMITS_WORDS:
+        command_commits(arguments[1:])
     elif arguments[0] == "compare":
         command_compare(arguments[1:])
     elif arguments[0] == "mcp":
         McpServer().serve()
     elif arguments[0] == "map":
         command_map(arguments[1:])
+    elif "--commits" in arguments or "-commits" in arguments:
+        command_commits(move_commits_first(arguments))
     else:
         command_show(arguments)
 
