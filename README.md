@@ -19,7 +19,11 @@ commits, measures every line, and shows you.
 
 ## Install
 
-**With your coding agent.** Paste this into Claude, Codex, Cursor or any other:
+Pick **one** of the two ways. Every block holds only what you copy.
+
+### Way 1: let your coding agent do it
+
+**1.** Copy this into Claude, Codex, Cursor or any other agent:
 
 ```text
 Set up cost-blame, which measures what each line of code costs to run (https://github.com/cost-blame/cost-blame):
@@ -32,25 +36,43 @@ Ask me which machine my code runs on, and save my answer with: ~/.local/bin/git-
 Then use ~/.local/bin/git-cost-blame to find the most expensive line in this project. Pick a command that is safe to run a few times, and tell me which one. Show me what you find and how you would fix it, before you change anything. How to use it: https://cost-blame.github.io/cost-blame/for-agents.md
 ```
 
-**Or yourself:**
+**2.** Answer when it asks which machine your code runs on.
+
+### Way 2: do it yourself
+
+You need macOS or Linux, git, and Python 3.9 or later (also if your project is in another language).
+
+**1.** Install:
 
 ```sh
 curl -fsSL https://cost-blame.github.io/install.sh | sh
 ```
 
-One file, on macOS or Linux. It needs git and Python 3.9 or later, also if your project is in another
-language. Or use `uv tool install git+https://github.com/cost-blame/cost-blame`, or `pipx install` with the same address.
+**2.** Open a new terminal, and go to your project's folder.
 
-Then, in any repo:
+**3.** See which lines cost the most. Put your own file in place of `app.py`:
 
 ```sh
-git cost-blame app.py                 # which lines cost the most, and who wrote them?
-git cost-blame --commits 5 app.py     # which of the last 5 commits made it slow?
-git cost-blame compare app.py         # did my edit really help?
+git cost-blame app.py
+```
+
+**4.** See which of the last 5 commits made it slow:
+
+```sh
+git cost-blame --commits 5 app.py
+```
+
+**5.** After you edit the file, check that it really got cheaper:
+
+```sh
+git cost-blame compare app.py
 ```
 
 The first time, cost-blame asks which machine your code runs on. Every result then shows what it costs
 there. Change it with `git cost-blame machine`, or choose `none` to see CPU time only.
+
+Rather use a Python installer in step 1? `uv tool install git+https://github.com/cost-blame/cost-blame`, or
+`pipx install` with the same address.
 
 ```console
 $ git cost-blame shop.py
@@ -67,15 +89,22 @@ cost-blame: 383 ms of CPU time
 <a id="agents"></a>
 ## Give it to your coding agent
 
-Your agent measures first, and proves the result.
+Your agent measures first, and proves the result. If you used Way 1 above, this is already done.
+
+**1.** Install cost-blame (step 1 of Way 2 above).
+
+**2.** Add it to your agents. This finds Claude, Codex, GitHub Copilot, Gemini, VS Code and Cursor on your computer,
+and shows what it will do before it does it:
 
 ```sh
 git cost-blame setup
 ```
 
-This finds Claude, Codex, GitHub Copilot, Gemini, VS Code and Cursor on your computer, shows what it will do, and adds
-cost-blame to them. Start a new chat and ask: *"report.py feels slow. Make it cheaper to run without changing
-what it prints."*
+**3.** Start a new chat in your agent, and ask:
+
+```text
+report.py feels slow. Make it cheaper to run without changing what it prints.
+```
 
 <p align="center"><img src="docs/plugin.png" alt="A Claude Code session: cost-blame finds the line that takes 81% of the time, Claude fixes it, and cost-blame confirms 83% less CPU time" width="820"></p>
 
@@ -87,18 +116,64 @@ program for real, so agents should ask you first.
 
 The plugins have everything in them, so these work without installing cost-blame first.
 
-| | |
-|---|---|
-| **Claude** (desktop app and terminal) | `claude plugin install cost-blame --marketplace cost-blame/cost-blame` |
-| **Codex** (desktop app and terminal) | `codex plugin marketplace add cost-blame/cost-blame`<br>`codex plugin add cost-blame@cost-blame` |
-| **GitHub Copilot** | `copilot plugin marketplace add cost-blame/cost-blame`<br>`copilot plugin install cost-blame@cost-blame` |
-| **Gemini** | `gemini extensions install https://github.com/cost-blame/cost-blame` |
+#### Claude (desktop app and terminal)
 
-**Any other app with MCP**, such as the Chat tab of Claude Desktop: install cost-blame as above, and add this to the
-app's MCP settings. If it cannot find `cost-blame`, give the full path, which `which git-cost-blame` prints.
+**1.** Run:
+
+```sh
+claude plugin install cost-blame --marketplace cost-blame/cost-blame
+```
+
+#### Codex (desktop app and terminal)
+
+**1.** Run:
+
+```sh
+codex plugin marketplace add cost-blame/cost-blame
+```
+
+**2.** Run:
+
+```sh
+codex plugin add cost-blame@cost-blame
+```
+
+#### GitHub Copilot
+
+**1.** Run:
+
+```sh
+copilot plugin marketplace add cost-blame/cost-blame
+```
+
+**2.** Run:
+
+```sh
+copilot plugin install cost-blame@cost-blame
+```
+
+#### Gemini
+
+**1.** Run:
+
+```sh
+gemini extensions install https://github.com/cost-blame/cost-blame
+```
+
+#### Any other app with MCP, such as the Chat tab of Claude Desktop
+
+**1.** Install cost-blame (step 1 of Way 2 above).
+
+**2.** Add this to the app's MCP settings:
 
 ```json
 { "mcpServers": { "cost-blame": { "command": "git-cost-blame", "args": ["mcp"] } } }
+```
+
+**3.** Only if the app cannot find it: run this, and put what it prints in place of `git-cost-blame` above.
+
+```sh
+which git-cost-blame
 ```
 
 **Any agent that can use a terminal** can run `git cost-blame` itself, with `--json` if it likes. To make it a habit,

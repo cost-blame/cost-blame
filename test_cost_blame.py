@@ -13,6 +13,7 @@ import tempfile
 import time
 import unicodedata
 import unittest
+from collections import defaultdict
 from unittest import mock
 
 TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "git-cost-blame")
@@ -758,6 +759,20 @@ class OtherLanguagesTest(RepoTest):
         placed = sum(sum(file["lines"].values()) for file in measured["files"].values())
         self.assertGreater(placed, 0.75 * measured["total"], measured)
         self.assertGreater(self.share("util.mjs", 4), 0.6, self.lines_of("util.mjs"))
+
+    def test_node_late_samples_do_not_take_time_from_reading_files(self):
+        def tick(activity, milliseconds, line):
+            return {"activity": activity, "elapsed": milliseconds * 1000, "state": 0, "calls": [line]}
+        # On a busy computer two samples arrived 100 ms late, because the program waited for a CPU.
+        log = mock.Mock(files=set(), ticks=(
+            [tick("running", 1, "loop")] * 98 + [tick("running", 100, "loop")] * 2 +
+            [tick("in system", 300, "read")]))
+        charged = defaultdict(float)
+        reader = mock.Mock(total=0.4, source_files=set())
+        reader.charge = lambda calls, seconds: charged.__setitem__(calls[0], charged[calls[0]] + seconds)
+        load_tool().charge_v8_logs([log], 0.4, reader)
+        self.assertAlmostEqual(charged["read"], 0.296, places=3)
+        self.assertAlmostEqual(charged["loop"], 0.104, places=3)
 
     @needs("node")
     def test_node_bills_reading_files(self):

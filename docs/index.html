@@ -67,10 +67,11 @@ button,select{font:inherit;color:inherit;cursor:pointer}
 .view[hidden]{display:none}.view>div:first-child{display:grid;gap:18px;font-size:18px;color:var(--soft)}
 .view img{width:100%;height:auto;display:block;border:1px solid var(--line);border-radius:12px}
 .copy{display:flex;align-items:center;gap:8px;border:1px solid var(--line);border-radius:10px;padding:4px 4px 4px 16px;background:var(--panel);width:100%}
-.copy code{flex:1;overflow-x:auto;white-space:nowrap;font:14px/1.5 var(--mono);color:var(--ink);padding-block:10px}
+.copy code{flex:1;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.5 var(--mono);color:var(--ink);padding-block:10px}
 .copy button{min-height:44px;padding:0 14px;border:0;border-radius:7px;background:#1c1c1c;font-size:14px}
-#install .panel{display:grid;gap:12px;max-width:820px}#install .panel[hidden]{display:none}
+#install .panel{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;max-width:820px}#install .panel[hidden]{display:none}
 #install{display:grid;gap:32px}
+#install ol{margin:0;padding-left:22px;display:grid;gap:16px}#install li{min-width:0}#install li p{margin:0 0 8px;color:var(--soft)}#install li p code{font:14px var(--mono);color:var(--ink)}
 .end .actions{justify-content:center}.end{text-align:center;display:grid;justify-items:center;gap:36px}
 .facts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:32px;border-top:1px solid var(--line);padding-block:48px}.facts b{font-weight:500}.facts p{font-size:15px;color:var(--soft)}
 footer{display:flex;flex-wrap:wrap;gap:8px 28px;padding-block:28px 48px;font-size:14px;color:var(--soft)}footer a{text-decoration:none;min-height:32px}footer a:hover{color:var(--ink)}
@@ -151,13 +152,13 @@ Both print exactly the same.</pre></div>
 <section id="install">
  <h2>Install</h2>
  <div class="chips" role="tablist" aria-label="Where to install it"></div>
- <div class="panel" data-name="Everything"><div class="copy"><code>curl -fsSL https://cost-blame.github.io/install.sh | sh</code><button>Copy</button></div><div class="copy"><code>~/.local/bin/git-cost-blame setup</code><button>Copy</button></div></div>
- <div class="panel" data-name="Claude"><div class="copy"><code>claude plugin install cost-blame --marketplace cost-blame/cost-blame</code><button>Copy</button></div></div>
- <div class="panel" data-name="Codex"><div class="copy"><code>codex plugin marketplace add cost-blame/cost-blame &amp;&amp; codex plugin add cost-blame@cost-blame</code><button>Copy</button></div></div>
- <div class="panel" data-name="Copilot"><div class="copy"><code>copilot plugin marketplace add cost-blame/cost-blame &amp;&amp; copilot plugin install cost-blame@cost-blame</code><button>Copy</button></div></div>
- <div class="panel" data-name="Gemini"><div class="copy"><code>gemini extensions install https://github.com/cost-blame/cost-blame</code><button>Copy</button></div></div>
- <div class="panel" data-name="Cursor, VS Code"><div class="copy"><code>curl -fsSL https://cost-blame.github.io/install.sh | sh</code><button>Copy</button></div><div class="copy"><code>~/.local/bin/git-cost-blame setup</code><button>Copy</button></div></div>
- <div class="panel" data-name="Any MCP app"><div class="copy"><code>curl -fsSL https://cost-blame.github.io/install.sh | sh</code><button>Copy</button></div><div class="copy"><code>{ "mcpServers": { "cost-blame": { "command": "git-cost-blame", "args": ["mcp"] } } }</code><button>Copy</button></div><p class="soft">Add the second block to your app's MCP settings.</p></div>
+ <div class="panel" data-name="Terminal"><ol><li><p>Run this in a terminal.</p><div class="copy"><code>curl -fsSL https://cost-blame.github.io/install.sh | sh</code><button>Copy</button></div></li><li><p>Open a new terminal.</p></li><li><p>In your project's folder, run this with your own file in place of <code>app.py</code>.</p><div class="copy"><code>git cost-blame app.py</code><button>Copy</button></div></li></ol></div>
+ <div class="panel" data-name="All agents"><ol><li><p>Run this in a terminal.</p><div class="copy"><code>curl -fsSL https://cost-blame.github.io/install.sh | sh</code><button>Copy</button></div></li><li><p>Open a new terminal.</p></li><li><p>Add it to your coding agents.</p><div class="copy"><code>git cost-blame setup</code><button>Copy</button></div></li><li><p>Start a new chat in your agent.</p></li></ol></div>
+ <div class="panel" data-name="Claude"><ol><li><p>Run this in a terminal.</p><div class="copy"><code>claude plugin install cost-blame --marketplace cost-blame/cost-blame</code><button>Copy</button></div></li><li><p>Start a new chat.</p></li></ol></div>
+ <div class="panel" data-name="Codex"><ol><li><p>Run this in a terminal.</p><div class="copy"><code>codex plugin marketplace add cost-blame/cost-blame</code><button>Copy</button></div></li><li><p>Then run this.</p><div class="copy"><code>codex plugin add cost-blame@cost-blame</code><button>Copy</button></div></li><li><p>Start a new chat.</p></li></ol></div>
+ <div class="panel" data-name="Copilot"><ol><li><p>Run this in a terminal.</p><div class="copy"><code>copilot plugin marketplace add cost-blame/cost-blame</code><button>Copy</button></div></li><li><p>Then run this.</p><div class="copy"><code>copilot plugin install cost-blame@cost-blame</code><button>Copy</button></div></li><li><p>Start a new chat.</p></li></ol></div>
+ <div class="panel" data-name="Gemini"><ol><li><p>Run this in a terminal.</p><div class="copy"><code>gemini extensions install https://github.com/cost-blame/cost-blame</code><button>Copy</button></div></li><li><p>Start a new chat.</p></li></ol></div>
+ <div class="panel" data-name="Any MCP app"><ol><li><p>Run this in a terminal.</p><div class="copy"><code>curl -fsSL https://cost-blame.github.io/install.sh | sh</code><button>Copy</button></div></li><li><p>Add this to your app's MCP settings.</p><div class="copy"><code>{ "mcpServers": { "cost-blame": { "command": "git-cost-blame", "args": ["mcp"] } } }</code><button>Copy</button></div></li><li><p>Restart the app.</p></li></ol></div>
 </section>
 
 <section class="end">

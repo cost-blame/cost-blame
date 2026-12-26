@@ -1510,22 +1510,27 @@ def charge_v8_logs(logs, cpu_seconds, reader):
                if tick["activity"] == UNCLEAR and tick["calls"]]
     for log in logs:
         reader.source_files.update(log.files)
+    # On a busy computer a sample can arrive late, after the thread waited for a CPU. So that this
+    # wait does not look like work, no running sample counts for much more than a usual one.
+    usual = statistics.median(tick["elapsed"] for tick in running) if running else 0
     running_seconds = sum(tick["elapsed"] for tick in running) / 1e6
+    worked_seconds = sum(min(tick["elapsed"], 3 * usual) for tick in running) / 1e6
     in_system_seconds = sum(tick["elapsed"] for tick in in_system) / 1e6
     if cpu_seconds is not None and unclear:
         unclear_seconds = sum(tick["elapsed"] for tick in unclear) / 1e6
-        if in_system_seconds + unclear_seconds <= 1.1 * (cpu_seconds - running_seconds):
+        if in_system_seconds + unclear_seconds <= 1.1 * (cpu_seconds - worked_seconds):
             # The program really used that much CPU time, so it was working and not waiting.
             in_system += unclear
             in_system_seconds += unclear_seconds
     running_share = 1.0
     system_share = 0.0  # older Node cannot tell waiting from working, so leave it out
     if cpu_seconds is not None:
-        if running_seconds > cpu_seconds:
+        if in_system and cpu_seconds > worked_seconds:
+            system_share = min(1.0, (cpu_seconds - worked_seconds) / in_system_seconds)
+        left_for_running = cpu_seconds - system_share * in_system_seconds
+        if running_seconds > left_for_running:
             # Other programs had the CPU for part of the time.
-            running_share = cpu_seconds / running_seconds
-        elif in_system:
-            system_share = min(1.0, (cpu_seconds - running_seconds) / in_system_seconds)
+            running_share = left_for_running / running_seconds
     for tick in running:
         seconds = tick["elapsed"] / 1e6 * running_share
         if tick["state"] == V8_WRITING_LOG:
