@@ -17,4 +17,6 @@ across commits. One Python file (`git-burn`), standard library only.
 - Never write into the user's working tree except the HTML they asked for.
   Measurements belong in the git directory, under `burn/`.
 - After changing the page, check it at 390 px and about 1000 px wide.
+- The website is `docs/index.html`. After changing the heatmap page, copy `sample-heatmap.html` to
+  `docs/heatmap.html`.
 - `HANDOFF.md` is a private working note. Do not commit it.

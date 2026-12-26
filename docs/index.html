@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>git burn: what each line costs to run</title>
+<meta name="description" content="git blame, but for what each line of code costs to run. A heatmap of your lines and commits, for Python, TypeScript, JavaScript, Go and Rust.">
+<meta property="og:title" content="git burn">
+<meta property="og:description" content="git blame, but for what each line of code costs to run.">
+<meta property="og:image" content="https://hemenduroy.github.io/git-burn/focus-mode.png">
+<link rel="icon" href="icon.svg">
+<style>
+:root{color-scheme:dark;--bg:#120718;--deep:#2d0f45;--ink:#f4eef7;--soft:#bfb0c9;--line:#4a3159;--hot:#fde725;--teal:#22a884;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif;overflow-x:clip}
+a{color:inherit;text-underline-offset:3px}
+h1,h2{line-height:1.08;margin:0;letter-spacing:-.02em;text-wrap:balance}
+h1{font-size:clamp(36px,5.4vw,60px)}h2{font-size:clamp(28px,3.6vw,42px)}
+h3{margin:0 0 4px;font-size:18px}p{margin:0;max-width:62ch}
+.soft{color:var(--soft)}small{font-size:14px;color:var(--soft)}
+.band{padding:clamp(40px,6vw,84px) max(5vw,16px)}.band>*{max-width:1180px;margin-inline:auto}
+.deep{background:var(--deep)}
+nav{display:flex;flex-wrap:wrap;gap:4px 22px;align-items:center;padding:14px max(5vw,16px)}
+nav a{text-decoration:none;min-height:44px;display:inline-flex;align-items:center;gap:9px}nav b{font-size:18px}nav span{flex:1}
+.hero{padding-top:clamp(16px,3vw,40px)}
+.hero>div,.two{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:clamp(28px,4vw,56px);align-items:center}
+.stack{display:grid;gap:18px}
+.copy{display:flex;align-items:center;gap:8px;background:#0b040f;border:1px solid var(--line);border-radius:10px;padding:4px 4px 4px 14px}
+.copy code{flex:1;overflow-x:auto;white-space:nowrap;font:14px/1.5 var(--mono);padding-block:10px}
+button,select{font:inherit;font-size:16px;color:var(--ink);background:#1d0d27;border:1px solid var(--line);border-radius:8px;min-height:44px;padding:0 14px;cursor:pointer}
+.copy button{font-size:14px}
+:focus-visible{outline:3px solid var(--hot);outline-offset:2px}
+.map{background:#0b040f;border:1px solid var(--line);border-radius:14px;padding:14px}
+#commits{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin-bottom:10px}
+#commits button{padding:8px 6px;font-size:14px;line-height:1.25}
+#commits button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+.row{display:grid;grid-template-columns:minmax(0,1fr) 92px;gap:8px;align-items:center;margin-bottom:3px}
+.row code{font:13px/26px var(--mono);white-space:pre;overflow:hidden;text-overflow:ellipsis}
+.row i{font-style:normal;font-size:13px;line-height:26px;min-height:26px;text-align:center;border-radius:4px;transition:background-color .5s}
+.row.gone code{opacity:.35}.row.gone i{background:repeating-linear-gradient(135deg,transparent 0 5px,#4a3159 5px 6px)!important}
+.row.star i{font-weight:700;box-shadow:0 0 0 2px #fff,0 0 16px 3px #fde72577}
+.total{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;justify-content:space-between;border-top:1px solid var(--line);margin-top:10px;padding-top:12px}
+.total b{font-size:24px;font-variant-numeric:tabular-nums}
+#session{background:#0b040f;border:1px solid var(--line);border-radius:14px;padding:22px;font-size:15px;display:grid;gap:14px}
+#session>div{display:grid;gap:6px}
+#session .you{background:var(--deep);border-radius:10px;padding:10px 14px;justify-self:end;max-width:90%}
+#session .tool{color:var(--teal);font:600 13.5px/1.5 var(--mono)}
+#session pre{margin:0;font:13px/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;background:#190b21;border-radius:8px;padding:10px 12px}
+#session mark{background:var(--hot);color:#120718;border-radius:3px;padding:0 4px;font-weight:700}
+.facts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:28px clamp(24px,4vw,56px);margin-top:32px}
+.cmds{display:grid;gap:10px;margin-top:28px}
+.cmds div{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:4px 24px;padding-block:12px;border-top:1px solid var(--line)}
+.cmds code{font:15px/1.6 var(--mono);color:var(--hot);overflow-wrap:anywhere}
+img{max-width:100%;height:auto;display:block;border-radius:12px;border:1px solid var(--line)}
+.go{display:inline-flex;align-items:center;min-height:48px;padding:0 20px;border-radius:10px;background:var(--hot);color:#120718;font-weight:700;text-decoration:none;justify-self:start}
+footer{padding:28px max(5vw,16px);border-top:1px solid var(--line);display:flex;flex-wrap:wrap;gap:8px 24px}
+@media(max-width:900px){.hero>div,.two{grid-template-columns:minmax(0,1fr)}.facts{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:600px){.cmds div{grid-template-columns:minmax(0,1fr)}.row code{font-size:11.5px}.row{grid-template-columns:minmax(0,1fr) 78px}#session{padding:14px}nav .hide{display:none}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}.row i{transition:none}}
+</style>
+<nav><a href="#top"><img src="icon.svg" alt="" width="30" height="30" style="border:0;border-radius:6px"><b>git burn</b></a><span></span><a class="hide" href="#agents">For agents</a><a class="hide" href="#cost">Cost</a><a href="#install">Install</a><a href="https://github.com/hemenduroy/git-burn">GitHub</a></nav>
+<main id="top">
+<section class="band hero"><div>
+ <div class="stack">
+  <h1>git blame, but for what each line costs to run</h1>
+  <p class="soft">git burn runs your program at each of its last commits and measures every line. See which commit made it slow, which line did it, and what that costs.</p>
+  <div class="copy"><code>curl -fsSL https://raw.githubusercontent.com/hemenduroy/git-burn/main/install.sh | sh</code><button>Copy</button></div>
+  <small>Python, TypeScript, JavaScript, Go and Rust. macOS and Linux. Free, MIT license.</small>
+ </div>
+ <div class="map" aria-label="Heatmap of shop.py">
+  <div id="commits"></div><div id="rows"></div>
+  <div class="total"><label>A million runs on <select id="machine" aria-label="Machine"></select></label><b id="sum"></b></div>
+ </div>
+</div></section>
+
+<section class="band deep" id="agents"><div class="two">
+ <div class="stack">
+  <h2>Your agent can prove it got faster</h2>
+  <p class="soft">With the plugin, a coding agent measures first, fixes the costliest line, then runs the old and new code in turns to see if it really helped. The plugin has everything in it.</p>
+  <h3>Claude</h3>
+  <div class="copy"><code>claude plugin install git-burn --marketplace hemenduroy/git-burn</code><button>Copy</button></div>
+  <h3>Codex</h3>
+  <div class="copy"><code>codex plugin marketplace add hemenduroy/git-burn</code><button>Copy</button></div>
+  <div class="copy"><code>codex plugin add git-burn@git-burn</code><button>Copy</button></div>
+ </div>
+ <div id="session">
+  <p class="you">report.py is expensive to run. Make it cheaper without changing what it prints.</p>
+  <div><span class="tool">git-burn: measure</span><pre>366 ms of CPU time. The most expensive lines:
+<mark>297 ms  81%</mark>  report.py:17  return sum(1 for ms in times if ms &lt; row["ms"]) / len(times)</pre></div>
+  <p>Line 17 takes 81% of the CPU time because it rescans a page's times for every row, so I'm replacing that with a binary search over sorted times.</p>
+  <div><span class="tool">git-burn: compare</span><pre><mark>CHEAPER: 83% less</mark>, 354 ms -&gt; 59 ms of CPU time. True in every one of the runs.
+Both print exactly the same.</pre></div>
+  <small>A real Claude Code session with the plugin, shortened.</small>
+ </div>
+</div></section>
+
+<section class="band" id="cost"><div class="two">
+ <div class="stack">
+  <h2>In dollars, on the machine you pick</h2>
+  <p class="soft">git burn recognizes the computer it runs on and has prices for about 1,300 machines: AWS, Azure, Google Cloud, Lambda, Cloudflare Workers, Vercel, Macs and PCs. Cloud prices come from each provider's own price list.</p>
+  <p class="soft">It is an estimate from CPU time. Memory, traffic and idle time come on top.</p>
+  <a class="go" href="heatmap.html">Open a live heatmap</a>
+ </div>
+ <a href="heatmap.html"><img src="focus-mode.png" width="2000" height="1130" alt="Heatmap with only the big lines, in dollars on an AWS m7i.large"></a>
+</div></section>
+
+<section class="band deep" id="install">
+ <h2>Three commands to know</h2>
+ <div class="cmds">
+  <div><code>git burn --commits 5 app.py</code><span>Which of the last 5 commits made it slow? Draws the heatmap in your terminal and as a web page.</span></div>
+  <div><code>git burn run app.py</code><span>Which lines are slow right now?</span></div>
+  <div><code>git burn compare app.py</code><span>Did my edit really help, or was it noise?</span></div>
+ </div>
+ <div class="facts">
+  <div><h3>Measured, not guessed</h3><p class="soft">No AI is involved in the numbers. Checked against programs that time their own lines: <a href="https://github.com/hemenduroy/git-burn#how-accurate-is-it">see how close it gets</a>.</p></div>
+  <div><h3>Your code stays with you</h3><p class="soft">No account and no telemetry. Old commits run in a temporary copy, so your files are not touched.</p></div>
+  <div><h3>It really runs your program</h3><p class="soft">Several times, old commits included. Use it on code you trust, and not on commands that send, delete or charge anything.</p></div>
+ </div>
+</section>
+</main>
+<footer class="soft"><span>git burn</span><a href="https://github.com/hemenduroy/git-burn">Source code</a><a href="https://github.com/hemenduroy/git-burn/issues">Report a problem</a><a href="https://github.com/hemenduroy/git-burn/blob/main/LICENSE">MIT license</a></footer>
+<script>{
+const rows=[[5, "def load_orders():", [0, 0, 0, 0]], [6, "    return [{\"id\": n, \"user\": n % 4000, \"total\": n % 97} for n in range(150000)]", [0.020011, 0.019985, 0.019985, 0.020006]], [9, "def find_vips(orders):", [null, 0, 0, 0]], [null, "    vips = []", [null, 0, 0, null]], [10, "    vips = set()", [null, null, null, 0]], [11, "    for order in orders:", [null, 0.001564, 0.001749, 0.001471]], [12, "        if order[\"total\"] > 60 and order[\"user\"] not in vips:", [null, 0.633643, 0.631582, 0.003527]], [null, "            vips.append(order[\"user\"])", [null, 0.00013, 0.000113, null]], [13, "            vips.add(order[\"user\"])", [null, null, null, 0]], [14, "    return vips", [null, 1e-06, 0, 0]], [17, "def sign(orders):", [null, null, 0, 0]], [18, "    signatures = []", [null, null, 0, 0]], [19, "    for order in orders:", [null, null, 0.003051, 0.002549]], [20, "        body = json.dumps(order, indent=2)", [null, null, 0.295147, 0.290711]], [21, "        signatures.append(hashlib.sha256(body.encode()).hexdigest())", [null, null, 0.057472, 0.056885]], [22, "    return signatures", [null, null, 0, 0]]], commits=[["Load orders", "Ana", 0.027232], ["Find VIP customers", "Ben", 0.655652], ["Sign every order", "Chloe", 1.016943], ["Use a set for VIPs", "Ana", 0.385444]], machines=[["AWS m7i.large", 14.0], ["Apple M4 (electricity)", 0.3365555555555556], ["Azure D2s_v5", 13.333333333333334], ["Google n2-standard-2", 13.48861111111111], ["AWS Lambda", 28.791666666666668], ["Cloudflare Workers", 20.0], ["Vercel Functions", 35.55555555555555]]; // measured by git burn, on the demo in demo.sh
+const ramp=["#2d0f45", "#46216a", "#443983", "#3b528b", "#31688e", "#28788e", "#21918c", "#22a884", "#35b779", "#6ccd5a", "#a5db36", "#d2e21b", "#fde725"];
+const get=(id)=>document.getElementById(id);
+let at=2;
+const highest=Math.max(...rows.flatMap((r)=>r[2]));
+const money=(v)=>"$"+v.toFixed(v>=1||v===0?2:Math.max(2,1-Math.floor(Math.log10(v))));
+function make(parent,tag,text){const n=document.createElement(tag);n.textContent=text;parent.append(n);return n;}
+commits.forEach(([name],i)=>make(get("commits"),"button",name).onclick=()=>{at=i;draw();});
+machines.forEach(([name],i)=>{make(get("machine"),"option",name).value=i;});
+const lines=rows.map(([,code])=>{const row=make(get("rows"),"div","");make(row,"code",code).title=code.trim();make(row,"i","");return row;});
+function draw(){
+  const rate=machines[get("machine").value][1];
+  const top=Math.max(...rows.map((r)=>r[2][at]??0));
+  [...get("commits").children].forEach((b,i)=>b.setAttribute("aria-pressed",i===at));
+  rows.forEach(([,,costs],i)=>{
+    const cost=costs[at], cell=lines[i].lastChild, step=Math.round(Math.sqrt((cost??0)/highest)*(ramp.length-1));
+    lines[i].className="row"+(cost===null?" gone":cost===top?" star":"");
+    cell.textContent=cost===null?"":(cost===top?"★ ":"")+(cost>0?money(cost*rate):"0");
+    cell.style.background=ramp[step];cell.style.color=step>5?"#0b0b0b":"#fff";
+  });
+  get("sum").textContent=money(commits[at][2]*rate);
+}
+get("machine").onchange=draw;draw();
+document.querySelectorAll(".copy button").forEach((b)=>b.onclick=async()=>{
+  try{await navigator.clipboard.writeText(b.previousElementSibling.textContent);b.textContent="Copied";}
+  catch{getSelection().selectAllChildren(b.previousElementSibling);b.textContent="Selected";}
+  setTimeout(()=>{b.textContent="Copy";},1500);
+});
+}</script>
+</html>
