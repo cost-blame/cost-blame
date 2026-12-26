@@ -57,17 +57,15 @@ tfoot td.code{font:600 12px system-ui,sans-serif;text-align:left}
 #position::-webkit-slider-thumb{-webkit-appearance:none;width:var(--commit-width);height:44px}
 #position::-moz-range-thumb{width:var(--commit-width);height:44px;border:0}
 table.replay{width:100%}
-.replay .bar{width:100%;min-width:60px;padding:0}
-.replay .bar i{display:block;width:0;height:18px;border-radius:0 4px 4px 0}
+.replay .code{width:100%;max-width:0}
 .replay td{transition:opacity var(--move) ease}
 .replay td.cell{transition:background-color var(--move) ease,box-shadow var(--move) ease}
-.replay .bar i{transition:width var(--move) ease,background-color var(--move) ease}
 .replay tr.missing td.number,.replay tr.missing td.code{color:#6e6e6e}
 #tip{position:fixed;z-index:4;max-width:280px;padding:9px 11px;border-radius:8px;background:var(--ink);color:var(--page);font-size:13px;pointer-events:none}
 @media (max-width:599px){.code{max-width:140px}td.code{font-size:11px}td.cell{min-width:66px}td{padding:0 4px}.replay .change{display:none}
  .indent{font-size:.4em}
  #player p{flex-wrap:wrap;gap:0 10px}#shownName{flex:0 0 100%}#shownDetails{flex:1 1 0}}
-@media (prefers-reduced-motion:reduce){.replay td,.replay td.cell,.replay .bar i{transition:none}}
+@media (prefers-reduced-motion:reduce){.replay td,.replay td.cell{transition:none}}
 </style>
 <main>
 <h1 id="title"></h1><p id="summary"></p>
@@ -76,6 +74,7 @@ table.replay{width:100%}
  <label id="billBox">Monthly bill for <span id="billVersion"></span> $<input id="bill" type="number" min="0" inputmode="decimal"></label>
  <label><input id="hot" type="checkbox"> Focus: big nodes only</label>
  <button id="replay"></button>
+ <button id="jump">Go to ★</button>
 </div>
 <div id="player" hidden>
  <p><strong id="shownName"></strong><span id="shownDetails"></span><span><strong id="shownTotal"></strong> <span id="shownChange"></span></span></p>
@@ -140,6 +139,10 @@ function addCode(tr, code) {
   cell.title = code.trim();
 }
 function draw() {
+  drawTable();
+  byId("jump").hidden = !document.querySelector("td.heaviest") || byId("table").offsetHeight < 1.5 * innerHeight;
+}
+function drawTable() {
   const kind = mode === "mem" ? "mem" : "cpu";
   const bill = Number(byId("bill").value);
   const baseTotal = versions[base].total.cpu;
@@ -170,7 +173,9 @@ function draw() {
   const biggestChange = Math.max(1e-9, ...changes.map(Math.abs));
   const threshold = compared ? 0.05 * Math.max(totals[last], totals[last - 1]) : Infinity;
 
-  const isHot = (rowCosts) => rowCosts.some((c, at) => c !== null && c >= 0.05 * totals[at] && c > 0);
+  // In big programs no line may reach 5%, so being close to the most expensive line counts too.
+  const isBig = (cost, at) => cost > 0 && (cost >= 0.05 * totals[at] || (cost >= 0.01 * totals[at] && cost >= 0.25 * heaviest[at]));
+  const isHot = (rowCosts) => rowCosts.some((cost, at) => cost !== null && isBig(cost, at));
   const colorOf = (cost) => RAMP[Math.round(Math.sqrt(cost / highest) * (RAMP.length - 1))]; // square root keeps small costs distinguishable from zero
 
   byId("ramp").style.background = `linear-gradient(90deg, ${RAMP.join(",")})`;
@@ -182,7 +187,7 @@ function draw() {
   replayVersions = versions.map((_, at) => at).filter((at) => totals[at] !== null);
   byId("replay").hidden = replayVersions.length < 2;
   if (replaying && replayVersions.length > 1) {
-    drawReplay(table, {costs, totals, heaviest, highest, isHot, colorOf});
+    drawReplay(table, {costs, totals, heaviest, isHot, colorOf});
     return;
   }
 
@@ -250,9 +255,9 @@ function draw() {
   }
 }
 
-// One column of heat that changes from commit to commit. Only colors and bar lengths
-// move gradually. Numbers switch at once, so every number shown was measured.
-function drawReplay(table, {costs, totals, heaviest, highest, isHot, colorOf}) {
+// One column of heat that changes from commit to commit. Only the colors
+// change gradually. Numbers switch at once, so every number shown was measured.
+function drawReplay(table, {costs, totals, heaviest, isHot, colorOf}) {
   table.className = "replay";
   byId("player").hidden = false;
   if (!replayVersions.includes(shownVersion)) shownVersion = replayVersions[0];
@@ -261,7 +266,6 @@ function drawReplay(table, {costs, totals, heaviest, highest, isHot, colorOf}) {
   add(head, "th", "number", "");
   add(head, "th", "code", "Line of code");
   add(head, "th", "", "Cost");
-  add(head, "th", "bar", "");
   add(add(head, "th", "change", "Change"), "small", "", "from the one before");
   const body = add(table, "tbody");
   const lines = [];
@@ -271,9 +275,8 @@ function drawReplay(table, {costs, totals, heaviest, highest, isHot, colorOf}) {
     add(tr, "td", "number", row.number ?? "–");
     addCode(tr, row.code);
     const cell = add(tr, "td", "cell");
-    const bar = add(add(tr, "td", "bar"), "i");
     const changeCell = add(tr, "td", "cell change");
-    lines.push({row, tr, cell, bar, changeCell, costs: costs[rowIndex]});
+    lines.push({row, tr, cell, changeCell, costs: costs[rowIndex]});
   });
 
   const highestTotal = Math.max(1e-9, ...replayVersions.map((at) => totals[at]));
@@ -303,7 +306,7 @@ function drawReplay(table, {costs, totals, heaviest, highest, isHot, colorOf}) {
     byId("position").setAttribute("aria-valuetext", `${version.subject}, ${byId("shownTotal").textContent}`);
 
     const threshold = before === null ? Infinity : 0.05 * Math.max(totals[at], totals[before]);
-    lines.forEach(({row, tr, cell, bar, changeCell, costs: lineCosts}) => {
+    lines.forEach(({row, tr, cell, changeCell, costs: lineCosts}) => {
       const cost = lineCosts[at];
       const isMissing = cost === null;
       const isHeaviest = !isMissing && cost > 0 && cost === heaviest[at];
@@ -322,8 +325,6 @@ function drawReplay(table, {costs, totals, heaviest, highest, isHot, colorOf}) {
         cell.dataset.tip = `${format(cost)}, ${percent}% of ${nameOf(version)}. Line by ${row.owner}.`;
         cell.tabIndex = 0;
       }
-      bar.style.width = (cost ?? 0) / highest * 100 + "%";
-      bar.style.backgroundColor = colorOf(cost ?? 0);
 
       const change = before === null ? 0 : (cost ?? 0) - (lineCosts[before] ?? 0);
       const isBigChange = change !== 0 && Math.abs(change) >= threshold;
@@ -383,6 +384,13 @@ document.addEventListener("scroll", () => { tip.hidden = true; }, true);
 document.querySelectorAll("[data-mode]").forEach((b) => b.addEventListener("click", () => { mode = b.dataset.mode; draw(); }));
 byId("bill").addEventListener("input", draw);
 byId("hot").addEventListener("change", draw);
+byId("jump").addEventListener("click", () => {
+  const stars = [...document.querySelectorAll("td.heaviest")];
+  // The newest commit's star, which is the one furthest to the right.
+  const star = stars.reduce((best, cell) => cell.cellIndex > best.cellIndex ? cell : best, stars[0]);
+  star.scrollIntoView({block: "center", inline: "nearest"});
+  star.focus({preventScroll: true});
+});
 byId("replay").addEventListener("click", () => setReplaying(!replaying));
 byId("play").addEventListener("click", () => {
   const isAtEnd = shownVersion === replayVersions[replayVersions.length - 1];

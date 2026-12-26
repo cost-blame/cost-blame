@@ -57,6 +57,8 @@ SECONDS_TO_CLEAN_UP = 20
 SECONDS_BETWEEN_REPORTS = 3
 FEWEST_RUNS_TO_COMPARE = 3
 SMALLEST_REAL_CHANGE = 0.03
+RUNS_TO_CHECK_A_RISE = 3
+SHORT_GO_RUN = 0.5  # seconds: fewer than 50 samples
 SKIPPED_FOLDERS = {"site-packages", "dist-packages", ".venv", "venv", "node_modules", "vendor", ".git"}
 
 
@@ -722,6 +724,7 @@ def run_other_language(language, options, paths, destination, history_path):
             if path != script_path}
         script_path = None
     reader.total = max(reader.total, sum(reader.cost_by_line.values()))
+    reader.is_rough = language == "go" and reader.total < SHORT_GO_RUN
     save_profile(reader, paths.root, destination, history_path, "cpu", version, script_path,
                  options.scratch)
     sys.exit(exit_code)
@@ -2012,6 +2015,7 @@ def summarize(meter, root, files):
                 lines.append({"path": path, "line": int(number), "cost": cost, "code": code.strip()})
     lines.sort(key=lambda line: -line["cost"])
     return {"total": meter.total, "unit": meter.unit, "missed_peak": meter.missed_peak,
+            "is_rough": getattr(meter, "is_rough", False),
             "placed": sum(line["cost"] for line in lines), "lines": lines[:MOST_LINES_REPORTED]}
 
 
@@ -2033,6 +2037,9 @@ def line_report(result, limit):
         texts.append(f"  {format_cost(elsewhere, result['unit']):>{widths[0]}}  "
                      f"{elsewhere / total:>{widths[1]}.0%}  not on a line of your files, such as "
                      "starting up or clearing memory")
+    if result.get("is_rough"):
+        texts.append("  Go counts in steps of 10 ms, so this run was too short for exact lines. Give it "
+                     "a second or more of work.")
     return texts
 
 
@@ -2389,6 +2396,7 @@ def command_backfill(arguments):
     clean_up_when_stopped()
 
     measured = []
+    biggest_rise = None
     session = os.path.realpath(tempfile.mkdtemp(prefix="git-burn-"))
     lacks_script = False
     try:
@@ -2402,6 +2410,20 @@ def command_backfill(arguments):
             elif problem.endswith("is not in this commit"):
                 lacks_script = True
             print(", ".join(filter(None, [*costs, problem])), flush=True)
+        rise = find_biggest_rise(measured)
+        if rise is not None:
+            name = f"{rise[1]['commit'][:7]} {printable(rise[1]['subject'][:60])}"
+            print(f"\nChecking the biggest rise: {name}", flush=True)
+            cpu_only = argparse.Namespace(**{**vars(options), "mem": False})
+            before, after, is_real = check_rise(*rise, lambda commit: measure_commit(
+                root, commit, language, python, script, script_path, cpu_only, session))
+            if is_real:
+                biggest_rise = describe_rise(before, after)
+            else:
+                biggest_rise = (
+                    f"No clear rise: {rise[1]['commit'][:7]} looked more expensive, but not when it "
+                    "ran again.\nThe computer was probably busy, so other commits may be off too. For "
+                    "a cleaner heatmap,\nclose other programs and run this again.")
     except KeyboardInterrupt:
         print("\ngit burn: stopped. The temporary copy was removed.", file=sys.stderr)
         sys.exit(130)
@@ -2433,25 +2455,59 @@ def command_backfill(arguments):
     write_map(root, file_to_draw, versions, options.bill, output_path)
     if file_to_draw != script_path and not options.file:
         print(f"\nDrawing {file_to_draw}, the most expensive file. Use --file to pick another.")
-    biggest_rise = describe_biggest_rise(measured)
     if biggest_rise:
         print("\n" + biggest_rise)
     print(f"\nHeatmap of {len(measured)} commit(s): {output_path}")
 
 
-def describe_biggest_rise(commits):
-    """Names the commit, and its line, that made the program most expensive."""
+def cpu_entries(commits):
     entries = {entry["commit"]: entry for entry in load_history()
                if entry["kind"] == "cpu" and not entry["dirty"]}
-    entries = [entries[commit] for commit in commits if commit in entries]
+    return [entries[commit] for commit in commits if commit in entries]
+
+
+def find_biggest_rise(commits):
+    """Returns the measurements before and after the commit that added the most, or None."""
+    entries = cpu_entries(commits)
     biggest = None
     for before, after in zip(entries, entries[1:]):
         rise = after["total"] - before["total"]
         if rise > 0.1 * before["total"] and (biggest is None or rise > biggest[0]):
             biggest = (rise, before, after)
-    if biggest is None:
-        return None
-    rise, before, after = biggest
+    return biggest[1:] if biggest else None
+
+
+def check_rise(before, after, measure_again):
+    """Runs both commits again, taking turns, because one slow run is often just a busy computer.
+    Keeps the middle run of each. Returns them, and whether the rise is real."""
+    commits = [before["commit"], after["commit"]]
+    entries = {commit: [] for commit in commits}
+    for _ in range(RUNS_TO_CHECK_A_RISE):
+        for commit in commits:
+            costs, _ = measure_again(commit)
+            if costs:
+                entries[commit] += cpu_entries([commit])
+    old, new = entries[commits[0]], entries[commits[1]]
+    if len(old) < RUNS_TO_CHECK_A_RISE or len(new) < RUNS_TO_CHECK_A_RISE:
+        return before, after, False
+    keep_entry(middle_run(old))
+    keep_entry(middle_run(new))
+    is_real = comparison_verdict(old, new).startswith("MORE EXPENSIVE")
+    return middle_run(old), middle_run(new), is_real
+
+
+def keep_entry(kept):
+    """Puts one measurement back in place of the newest one of the same commit."""
+    history = load_history()
+    for position, entry in enumerate(history):
+        if (entry["commit"], entry["kind"], entry["dirty"]) == (kept["commit"], kept["kind"], False):
+            history[position] = kept
+    write_json(profile_path("history"), history)
+
+
+def describe_rise(before, after):
+    """Names the commit, and its line, that made the program more expensive."""
+    rise = after["total"] - before["total"]
     old_costs = defaultdict(float)
     for path, measured_file in before["files"].items():
         code_lines = split_lines(measured_file["code"])
@@ -2517,6 +2573,9 @@ def confirm_backfill(options, root, commits):
     print(f"This runs your program {runs} time(s) across the {which}:\n\n"
           f"  {command}\n\n"
           "Every run is real. Anything it sends, deletes or writes elsewhere happens each time.")
+    if len(commits) > 1:
+        print(f"If a commit looks more expensive, up to {2 * RUNS_TO_CHECK_A_RISE} more runs check "
+              "whether it really is.")
     if options.mem:
         print("Memory runs can be 10 to 50 times slower than normal.")
     if git("-C", root, "status", "--porcelain", "--untracked-files=no").strip():
@@ -2549,33 +2608,29 @@ def measure_commit(root, commit, language, python, script, script_path, options,
         if problem is not None:
             return costs, f"skipped: {problem}"
         for kind in (["cpu", "mem"] if options.mem else ["cpu"]):
-            command = [python, os.path.realpath(__file__), "run", "--python-chosen",
-                       "--backfill-from", root, "--scratch", session]
-            if kind == "mem":
-                command.append("--mem")
-            if options.keep_script:
-                command.append("--hide-script")
-            if options.module:
-                command.append("-m")
-            command += command_words
-            result_path = os.path.join(session, RESULT_FILE)
-            if os.path.exists(result_path):
-                os.remove(result_path)
-            problem = run_quietly(command, start_folder, os.path.join(folder, "output.txt"))
+            command = command_for_copy(python, root, session, kind, options, command_words)
+            result, problem = run_and_measure(command, start_folder, session)
             if problem is None:
-                if not os.path.isfile(result_path):
-                    problem = "it ended before it could be measured"
-                else:
-                    with open(result_path) as source:
-                        result = json.load(source)
-                    cost = format_cost(result["total"], "bytes" if kind == "mem" else "seconds")
-                    costs.append(cost + missed_peak_note(result["missed_peak"]))
-            if problem is not None:
+                cost = format_cost(result["total"], result["unit"])
+                costs.append(cost + missed_peak_note(result["missed_peak"]))
+            else:
                 problem = printable(problem)
                 return costs, f"memory failed: {problem}" if costs else f"skipped: {problem}"
         return costs, None
     finally:
         remove_worktree(root, worktree, folder)
+
+
+def command_for_copy(python, root, scratch, kind, options, command_words):
+    command = [python, os.path.realpath(__file__), "run", "--python-chosen",
+               "--backfill-from", root, "--scratch", scratch]
+    if kind == "mem":
+        command.append("--mem")
+    if options.keep_script:
+        command.append("--hide-script")
+    if options.module:
+        command.append("-m")
+    return command + command_words
 
 
 def copy_path_for(root, folder):
@@ -2693,6 +2748,20 @@ def run_quietly(command, folder, output_path, printed_path=os.devnull):
         output.seek(0)
         reason = main_error(output.read())
     return reason or f"it exited with code {exit_code}"
+
+
+def run_and_measure(command, folder, scratch, printed_path=os.devnull):
+    """Runs git burn on one version of the program. Returns (result, problem)."""
+    result_path = os.path.join(scratch, RESULT_FILE)
+    if os.path.exists(result_path):
+        os.remove(result_path)
+    problem = run_quietly(command, folder, os.path.join(scratch, "output.txt"), printed_path)
+    if problem is None and not os.path.isfile(result_path):
+        problem = "it ended before it could be measured"
+    if problem is not None:
+        return None, problem
+    with open(result_path) as source:
+        return json.load(source), None
 
 
 def stop_group(process):
@@ -2838,26 +2907,18 @@ def command_compare(arguments):
         plans = {
             "before": ([*run, "--backfill-from", root, *module_flag, *command_words], start_folder),
             "now": ([*run, *module_flag, options.target, *options.target_arguments], os.getcwd())}
-        result_path = os.path.join(session, RESULT_FILE)
-        printed_path = os.path.join(session, "printed.txt")
         for turn in range(options.runs):
             print(f"[{turn + 1}/{options.runs}]", end=" ", flush=True)
             for name, (command, run_folder) in plans.items():
-                if os.path.exists(result_path):
-                    os.remove(result_path)
-                problem = run_quietly(command, run_folder, os.path.join(session, "output.txt"),
-                                      printed_path)
-                if problem is None and not os.path.isfile(result_path):
-                    problem = "it ended before it could be measured"
+                printed_path = os.path.join(session, "printed.txt")
+                result, problem = run_and_measure(command, run_folder, session, printed_path)
                 if problem is not None:
                     print(flush=True)
                     version = commit[:7] if name == "before" else "your current files"
                     fail(f"the run of {version} failed: {printable(problem)}")
-                with open(result_path) as source:
-                    results[name].append(json.load(source))
+                results[name].append(result)
                 printed[name].add(file_hash(printed_path))
-                print(f"{name} {format_cost(results[name][-1]['total'], 'seconds')}  ",
-                      end="", flush=True)
+                print(f"{name} {format_cost(result['total'], 'seconds')}  ", end="", flush=True)
             print(flush=True)
     except KeyboardInterrupt:
         print("\ngit burn: stopped. The temporary copy was removed.", file=sys.stderr)
@@ -3350,17 +3411,15 @@ tfoot td.code{font:600 12px system-ui,sans-serif;text-align:left}
 #position::-webkit-slider-thumb{-webkit-appearance:none;width:var(--commit-width);height:44px}
 #position::-moz-range-thumb{width:var(--commit-width);height:44px;border:0}
 table.replay{width:100%}
-.replay .bar{width:100%;min-width:60px;padding:0}
-.replay .bar i{display:block;width:0;height:18px;border-radius:0 4px 4px 0}
+.replay .code{width:100%;max-width:0}
 .replay td{transition:opacity var(--move) ease}
 .replay td.cell{transition:background-color var(--move) ease,box-shadow var(--move) ease}
-.replay .bar i{transition:width var(--move) ease,background-color var(--move) ease}
 .replay tr.missing td.number,.replay tr.missing td.code{color:#6e6e6e}
 #tip{position:fixed;z-index:4;max-width:280px;padding:9px 11px;border-radius:8px;background:var(--ink);color:var(--page);font-size:13px;pointer-events:none}
 @media (max-width:599px){.code{max-width:140px}td.code{font-size:11px}td.cell{min-width:66px}td{padding:0 4px}.replay .change{display:none}
  .indent{font-size:.4em}
  #player p{flex-wrap:wrap;gap:0 10px}#shownName{flex:0 0 100%}#shownDetails{flex:1 1 0}}
-@media (prefers-reduced-motion:reduce){.replay td,.replay td.cell,.replay .bar i{transition:none}}
+@media (prefers-reduced-motion:reduce){.replay td,.replay td.cell{transition:none}}
 </style>
 <main>
 <h1 id="title"></h1><p id="summary"></p>
@@ -3369,6 +3428,7 @@ table.replay{width:100%}
  <label id="billBox">Monthly bill for <span id="billVersion"></span> $<input id="bill" type="number" min="0" inputmode="decimal"></label>
  <label><input id="hot" type="checkbox"> Focus: big nodes only</label>
  <button id="replay"></button>
+ <button id="jump">Go to ★</button>
 </div>
 <div id="player" hidden>
  <p><strong id="shownName"></strong><span id="shownDetails"></span><span><strong id="shownTotal"></strong> <span id="shownChange"></span></span></p>
@@ -3433,6 +3493,10 @@ function addCode(tr, code) {
   cell.title = code.trim();
 }
 function draw() {
+  drawTable();
+  byId("jump").hidden = !document.querySelector("td.heaviest") || byId("table").offsetHeight < 1.5 * innerHeight;
+}
+function drawTable() {
   const kind = mode === "mem" ? "mem" : "cpu";
   const bill = Number(byId("bill").value);
   const baseTotal = versions[base].total.cpu;
@@ -3463,7 +3527,9 @@ function draw() {
   const biggestChange = Math.max(1e-9, ...changes.map(Math.abs));
   const threshold = compared ? 0.05 * Math.max(totals[last], totals[last - 1]) : Infinity;
 
-  const isHot = (rowCosts) => rowCosts.some((c, at) => c !== null && c >= 0.05 * totals[at] && c > 0);
+  // In big programs no line may reach 5%, so being close to the most expensive line counts too.
+  const isBig = (cost, at) => cost > 0 && (cost >= 0.05 * totals[at] || (cost >= 0.01 * totals[at] && cost >= 0.25 * heaviest[at]));
+  const isHot = (rowCosts) => rowCosts.some((cost, at) => cost !== null && isBig(cost, at));
   const colorOf = (cost) => RAMP[Math.round(Math.sqrt(cost / highest) * (RAMP.length - 1))]; // square root keeps small costs distinguishable from zero
 
   byId("ramp").style.background = `linear-gradient(90deg, ${RAMP.join(",")})`;
@@ -3475,7 +3541,7 @@ function draw() {
   replayVersions = versions.map((_, at) => at).filter((at) => totals[at] !== null);
   byId("replay").hidden = replayVersions.length < 2;
   if (replaying && replayVersions.length > 1) {
-    drawReplay(table, {costs, totals, heaviest, highest, isHot, colorOf});
+    drawReplay(table, {costs, totals, heaviest, isHot, colorOf});
     return;
   }
 
@@ -3543,9 +3609,9 @@ function draw() {
   }
 }
 
-// One column of heat that changes from commit to commit. Only colors and bar lengths
-// move gradually. Numbers switch at once, so every number shown was measured.
-function drawReplay(table, {costs, totals, heaviest, highest, isHot, colorOf}) {
+// One column of heat that changes from commit to commit. Only the colors
+// change gradually. Numbers switch at once, so every number shown was measured.
+function drawReplay(table, {costs, totals, heaviest, isHot, colorOf}) {
   table.className = "replay";
   byId("player").hidden = false;
   if (!replayVersions.includes(shownVersion)) shownVersion = replayVersions[0];
@@ -3554,7 +3620,6 @@ function drawReplay(table, {costs, totals, heaviest, highest, isHot, colorOf}) {
   add(head, "th", "number", "");
   add(head, "th", "code", "Line of code");
   add(head, "th", "", "Cost");
-  add(head, "th", "bar", "");
   add(add(head, "th", "change", "Change"), "small", "", "from the one before");
   const body = add(table, "tbody");
   const lines = [];
@@ -3564,9 +3629,8 @@ function drawReplay(table, {costs, totals, heaviest, highest, isHot, colorOf}) {
     add(tr, "td", "number", row.number ?? "–");
     addCode(tr, row.code);
     const cell = add(tr, "td", "cell");
-    const bar = add(add(tr, "td", "bar"), "i");
     const changeCell = add(tr, "td", "cell change");
-    lines.push({row, tr, cell, bar, changeCell, costs: costs[rowIndex]});
+    lines.push({row, tr, cell, changeCell, costs: costs[rowIndex]});
   });
 
   const highestTotal = Math.max(1e-9, ...replayVersions.map((at) => totals[at]));
@@ -3596,7 +3660,7 @@ function drawReplay(table, {costs, totals, heaviest, highest, isHot, colorOf}) {
     byId("position").setAttribute("aria-valuetext", `${version.subject}, ${byId("shownTotal").textContent}`);
 
     const threshold = before === null ? Infinity : 0.05 * Math.max(totals[at], totals[before]);
-    lines.forEach(({row, tr, cell, bar, changeCell, costs: lineCosts}) => {
+    lines.forEach(({row, tr, cell, changeCell, costs: lineCosts}) => {
       const cost = lineCosts[at];
       const isMissing = cost === null;
       const isHeaviest = !isMissing && cost > 0 && cost === heaviest[at];
@@ -3615,8 +3679,6 @@ function drawReplay(table, {costs, totals, heaviest, highest, isHot, colorOf}) {
         cell.dataset.tip = `${format(cost)}, ${percent}% of ${nameOf(version)}. Line by ${row.owner}.`;
         cell.tabIndex = 0;
       }
-      bar.style.width = (cost ?? 0) / highest * 100 + "%";
-      bar.style.backgroundColor = colorOf(cost ?? 0);
 
       const change = before === null ? 0 : (cost ?? 0) - (lineCosts[before] ?? 0);
       const isBigChange = change !== 0 && Math.abs(change) >= threshold;
@@ -3676,6 +3738,13 @@ document.addEventListener("scroll", () => { tip.hidden = true; }, true);
 document.querySelectorAll("[data-mode]").forEach((b) => b.addEventListener("click", () => { mode = b.dataset.mode; draw(); }));
 byId("bill").addEventListener("input", draw);
 byId("hot").addEventListener("change", draw);
+byId("jump").addEventListener("click", () => {
+  const stars = [...document.querySelectorAll("td.heaviest")];
+  // The newest commit's star, which is the one furthest to the right.
+  const star = stars.reduce((best, cell) => cell.cellIndex > best.cellIndex ? cell : best, stars[0]);
+  star.scrollIntoView({block: "center", inline: "nearest"});
+  star.focus({preventScroll: true});
+});
 byId("replay").addEventListener("click", () => setReplaying(!replaying));
 byId("play").addEventListener("click", () => {
   const isAtEnd = shownVersion === replayVersions[replayVersions.length - 1];

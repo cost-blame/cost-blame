@@ -193,6 +193,29 @@ class GitBurnTest(RepoTest):
         self.assertEqual(len(costs), 3)
         self.assertGreater(costs[2], 0)
 
+    def test_a_rise_is_checked_before_it_is_announced(self):
+        runs = os.path.join(self.folder.name, "runs")
+        self.write("app.py", (
+            "import os\n"
+            f"open({runs!r}, 'a').write('.')\n"
+            f"is_busy = os.path.getsize({runs!r}) == 2  # one slow run, as on a busy computer\n"
+            "for n in range(4_000_000 if is_busy else 400_000):\n"
+            "    n * n\n"))
+        self.write("other.py", "# nothing to do with it\n")
+        result = self.burn("backfill", "2", "--yes", "app.py")
+        self.assertIn("No clear rise", result.stdout, result.stderr)
+        self.assertNotIn("Biggest rise", result.stdout)
+        self.assertEqual(os.path.getsize(runs), 8)
+        with open(os.path.join(self.folder.name, ".git", "burn", "history.json")) as source:
+            totals = [entry["total"] for entry in json.load(source)]
+        self.assertLess(max(totals), 3 * min(totals))  # the slow run is not in the heatmap
+        self.write("app.py", "for n in range(400_000): n * n\n")
+        self.write("app.py", "for n in range(400_000): n * n\nfor n in range(900_000): n + n\n")
+        result = self.burn("backfill", "2", "--yes", "app.py")
+        self.assertIn("mostly app.py:2", result.stdout, result.stderr)
+        worktrees = self.shell("git", "worktree", "list").stdout.strip().split("\n")
+        self.assertEqual(len(worktrees), 1)
+
     def test_versions_match(self):
         with open(os.path.join(os.path.dirname(TOOL), "pyproject.toml")) as source:
             version = re.search(r'^version = "(.*)"', source.read(), re.MULTILINE)[1]
@@ -656,6 +679,14 @@ class SafetyTest(RepoTest):
         with open(self.report) as source:
             return source.read().split()
 
+    def without_checks(self, seen, count):
+        """Backfill runs two neighbours three more times if one looked more expensive."""
+        first, checks = seen[:count], seen[count:]
+        if checks:
+            pairs = [list(pair) * 3 for pair in zip(first, first[1:])]
+            self.assertIn(checks, pairs)
+        return first
+
     def setUp(self):
         super().setUp()
         outside = tempfile.TemporaryDirectory()
@@ -742,7 +773,7 @@ class SafetyTest(RepoTest):
         self.commit("Two")
         result = self.burn(*self.COMMAND, "app.js")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.seen(), ["old", "new"])
+        self.assertEqual(self.without_checks(self.seen(), 2), ["old", "new"])
         self.assertEqual(self.read("packages/lib/index.js"), "exports.name = 'new';\n")
         self.assertEqual(self.read("node_modules/dep/index.js"), "exports.n = 1;\n")
 
@@ -768,7 +799,9 @@ class SafetyTest(RepoTest):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         result = self.burn("run", "cargo", "run")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.seen(), ["one", "two", "one-again", "edited"])
+        seen = self.seen()
+        self.assertEqual(self.without_checks(seen[:-1], 3), ["one", "two", "one-again"])
+        self.assertEqual(seen[-1], "edited")
         self.assertIn("src/main.rs", self.profile("cpu")["files"])
         self.assertFalse(os.path.exists(os.path.join(self.folder.name, "Cargo.lock")))
 

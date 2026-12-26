@@ -117,8 +117,9 @@ Chloe                   295 ms  29%  █████████
 
 ## Is it safe?
 
-**It really runs your program**: `backfill` once per commit, `compare` 10 times. Anything it sends,
-deletes or charges happens each time. Both show you the command and ask first.
+**It really runs your program**: `backfill` once per commit, plus up to 6 times to check the biggest
+rise, and `compare` 10 times. Anything it sends, deletes or charges happens each time. Both show you
+the command and ask first.
 
 - Each commit runs in a temporary copy that is removed afterwards. Your files, branch and
   uncommitted work are not touched.
@@ -149,7 +150,13 @@ samples on macOS. Tight Python loops of very cheap lines are harder: there we ha
 Time that cannot be tied to a line is never spread over the others. It is shown as "Elsewhere".
 
 It measures CPU time, so waiting for a network, a database or a timer does not count. Each commit
-is measured once, so small differences in the heatmap are noise. `compare` is made for those.
+is measured once, so small differences in the heatmap are noise, and a busy computer adds more. Close
+other programs first. Before backfill names a commit as the biggest rise, it runs that commit and the
+one before it three more times each. For small differences, use `compare`.
+
+We also ran it on real projects: [Black](https://github.com/psf/black) (10 commits),
+[ripgrep](https://github.com/BurntSushi/ripgrep) (4), [got](https://github.com/sindresorhus/got) and
+[fzf](https://github.com/junegunn/fzf) (5 each). Every commit could be measured.
 
 ## How it works
 
@@ -194,7 +201,9 @@ The reason is printed next to it. The usual ones:
 - Windows, GPUs, and programs that never end, such as servers. Call the code from a benchmark.
 - Programs that yours starts. They count toward the total, but not on a line. Neither do Python's
   other threads: their time goes to the line the main thread was on.
-- TypeScript runs directly on Node 22.18 or later. Compiled TypeScript needs source maps. `.tsx` needs
+- In web servers and clients, much of the time is Node's own work between your lines, and shows as
+  "Elsewhere". In our got benchmark that was 75%.
+- TypeScript runs directly on Node 22.18 or later, or with `node --import=tsx/esm`. Compiled TypeScript needs source maps. `.tsx` needs
   a build.
 - Go takes 100 samples a second, so give it a second or more of work. Nothing is measured if the
   program ends with `log.Fatal`, a panic or Ctrl-C, or makes a CPU profile itself.
