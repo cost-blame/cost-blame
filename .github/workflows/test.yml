@@ -115,14 +115,19 @@ jobs:
       - name: Copilot and Gemini
         run: |
           npm install --global @github/copilot@1.0.129 @google/gemini-cli@0.74.1
-          copilot plugin install "$PWD"
+          copilot plugin marketplace add "$PWD"
+          copilot plugin install git-burn@git-burn
           copilot plugin list
+          # Gemini asks before it takes a folder on this computer. From GitHub it does not.
+          mkdir -p "$HOME/.gemini"
+          echo "{\"$PWD\": \"TRUST_FOLDER\"}" > "$HOME/.gemini/trustedFolders.json"
           gemini extensions install "$PWD" --consent
           gemini extensions list
       - name: git burn setup does all of that by itself, on a computer without it
         run: |
           export HOME="$(mktemp -d)" GIT_BURN_REPO="$PWD"
-          mkdir "$HOME/.cursor"
+          mkdir "$HOME/.cursor" "$HOME/.gemini"
+          echo "{\"$PWD\": \"TRUST_FOLDER\"}" > "$HOME/.gemini/trustedFolders.json"
           python3 git-burn setup --yes | tee setup.txt
           for agent in Claude Codex "GitHub Copilot" Gemini Cursor; do grep -q "^$agent: ready" setup.txt; done
           python3 git-burn setup --yes  # a second time does no harm

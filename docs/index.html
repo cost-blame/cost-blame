@@ -136,7 +136,7 @@ Both print exactly the same.</pre></div>
  <div class="panel" data-name="Everything"><div class="copy"><code>curl -fsSL https://raw.githubusercontent.com/hemenduroy/git-burn/main/install.sh | sh</code><button>Copy</button></div><div class="copy"><code>~/.local/bin/git-burn setup</code><button>Copy</button></div><p class="soft">The second line finds the coding agents on your computer, asks, and adds git burn to them.</p></div>
  <div class="panel" data-name="Claude"><div class="copy"><code>claude plugin install git-burn --marketplace hemenduroy/git-burn</code><button>Copy</button></div><p class="soft">For Claude Code and the desktop app. Nothing else to install.</p></div>
  <div class="panel" data-name="Codex"><div class="copy"><code>codex plugin marketplace add hemenduroy/git-burn &amp;&amp; codex plugin add git-burn@git-burn</code><button>Copy</button></div><p class="soft">For the terminal and OpenAI's desktop app. Nothing else to install.</p></div>
- <div class="panel" data-name="Copilot"><div class="copy"><code>copilot plugin install hemenduroy/git-burn</code><button>Copy</button></div></div>
+ <div class="panel" data-name="Copilot"><div class="copy"><code>copilot plugin marketplace add hemenduroy/git-burn &amp;&amp; copilot plugin install git-burn@git-burn</code><button>Copy</button></div></div>
  <div class="panel" data-name="Gemini"><div class="copy"><code>gemini extensions install https://github.com/hemenduroy/git-burn</code><button>Copy</button></div></div>
  <div class="panel" data-name="Cursor, VS Code"><div class="copy"><code>curl -fsSL https://raw.githubusercontent.com/hemenduroy/git-burn/main/install.sh | sh</code><button>Copy</button></div><div class="copy"><code>~/.local/bin/git-burn setup</code><button>Copy</button></div></div>
  <div class="panel" data-name="Any MCP app"><div class="copy"><code>curl -fsSL https://raw.githubusercontent.com/hemenduroy/git-burn/main/install.sh | sh</code><button>Copy</button></div><div class="copy"><code>{ "mcpServers": { "git-burn": { "command": "git-burn", "args": ["mcp"] } } }</code><button>Copy</button></div><p class="soft">Paste the second line into the app's MCP settings.</p></div>
@@ -180,7 +180,15 @@ get("machine").onchange=draw;draw();
 async function copy(button,label,text,done){
   const before=label.textContent;
   try{await navigator.clipboard.writeText(text);label.textContent=done;}
-  catch{label.textContent="Could not copy";}
+  catch{
+    // Some browsers do not allow the above, such as those inside other apps.
+    const box=make(document.body,"textarea",text);
+    box.style.cssText="position:fixed;top:0;opacity:0";box.select();
+    const copied=document.execCommand("copy");
+    box.remove();button.focus({preventScroll:true});
+    label.textContent=copied?done:"Select it below";
+    if(!copied&&button.matches(".agent")){get("prompt").parentElement.open=true;getSelection().selectAllChildren(get("prompt"));get("prompt").scrollIntoView({block:"nearest"});}
+  }
   setTimeout(()=>{label.textContent=before;},2500);
 }
 for(const b of document.querySelectorAll(".copy button"))b.onclick=()=>copy(b,b,b.previousElementSibling.textContent,"Copied");

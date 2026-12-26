@@ -88,7 +88,7 @@ The plugins have everything in them, so these work without installing git burn f
 |---|---|
 | **Claude** (desktop app and terminal) | `claude plugin install git-burn --marketplace hemenduroy/git-burn` |
 | **Codex** (desktop app and terminal) | `codex plugin marketplace add hemenduroy/git-burn`<br>`codex plugin add git-burn@git-burn` |
-| **GitHub Copilot** | `copilot plugin install hemenduroy/git-burn` |
+| **GitHub Copilot** | `copilot plugin marketplace add hemenduroy/git-burn`<br>`copilot plugin install git-burn@git-burn` |
 | **Gemini** | `gemini extensions install https://github.com/hemenduroy/git-burn` |
 
 **Any other app with MCP**, such as the Chat tab of Claude Desktop: install git burn as above, and add this to the
