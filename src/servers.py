@@ -42,6 +42,32 @@ def is_listening(port):
         return False
 
 
+def is_listening_socket(descriptor):
+    """Whether this open file of ours is a socket that waits for connections."""
+    try:
+        if not stat.S_ISSOCK(os.fstat(descriptor).st_mode):
+            return False
+        # A copy, so that closing it leaves the program's own socket open.
+        with socket.socket(fileno=os.dup(descriptor)) as copy:
+            is_internet = copy.family in (socket.AF_INET, socket.AF_INET6)
+            if not is_internet or copy.type != socket.SOCK_STREAM:
+                return False
+            if sys.platform == "darwin":
+                state = copy.getsockopt(socket.IPPROTO_TCP, MAC_TCP_CONNECTION_INFO, 112)[0]
+                return state == TCP_LISTEN_STATE
+            return copy.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) == 1
+    except OSError:
+        return False
+
+
+def has_listening_socket():
+    """Whether this program now waits for connections, so its start-up is over."""
+    # Making a socket object applies this setting to it, which would change the program's own.
+    if socket.getdefaulttimeout() is not None:
+        return False
+    return any(is_listening_socket(int(name)) for name in os.listdir("/dev/fd"))
+
+
 def process_and_children(process_id):
     listing = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True)
     children = defaultdict(list)

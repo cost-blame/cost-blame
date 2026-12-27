@@ -1,5 +1,26 @@
+def split_off_startup(meter):
+    """Takes what a server spent before it listened out of what it cost to do its work.
+
+    Returns what was taken out, or None.
+    """
+    startup = getattr(meter, "startup", None)
+    if startup is None or not meter.is_server_run:
+        return None
+    seconds, cost_by_line = startup
+    for line, cost in cost_by_line.items():
+        remaining = meter.cost_by_line.get(line, 0.0) - cost
+        if remaining > 1e-9:
+            meter.cost_by_line[line] = remaining
+        else:
+            meter.cost_by_line.pop(line, None)
+    seconds = min(seconds, meter.total)
+    meter.total -= seconds
+    return seconds, cost_by_line
+
+
 def save_profile(meter, root, destination, history_path, kind, version, script_path, options,
                  machine):
+    startup = split_off_startup(meter)
     files = {}
     if script_path is not None:
         # Listed even if it was too quick to sample, so its cost shows as 0, not missing.
@@ -21,6 +42,8 @@ def save_profile(meter, root, destination, history_path, kind, version, script_p
               "another process, such as with auto-reload or workers, switch that off.",
               file=sys.stderr)
     result = summarize(meter, root, files)
+    if startup is not None:
+        result["startup"] = startup_report(root, *startup)
     if machine is not None:
         result["dollars_per_second"] = dollars_per_cpu_second(machine) * machine["runs"]
         result["price_note"] = price_note(machine)
@@ -40,6 +63,21 @@ def save_profile(meter, root, destination, history_path, kind, version, script_p
         return
     use_color = wants_color(sys.stderr)
     print("\n" + "\n".join(run_report(result, LINES_AFTER_RUN, use_color)), file=sys.stderr)
+
+
+def startup_report(root, total, cost_by_line):
+    """What starting a server took, and the lines that took most of it."""
+    lines = []
+    ordered = sorted(cost_by_line.items(), key=lambda item: -item[1])
+    for (path, number), cost in ordered:
+        full_path = os.path.join(root, path)
+        if len(lines) == LINES_AFTER_COMPARE or cost < 0.05 * total or not os.path.isfile(full_path):
+            break
+        with open(full_path, encoding="utf-8", errors="replace") as source:
+            code_lines = split_lines(source.read())
+        code = code_lines[number - 1].strip() if number <= len(code_lines) else ""
+        lines.append({"path": path, "line": number, "cost": cost, "code": code})
+    return {"total": total, "lines": lines}
 
 
 def save_run_page(folder, root, kind, version, total, files, script_path, options, waiting=None):
@@ -116,6 +154,12 @@ def run_report(result, limit, use_color=False):
         rows.append("  This was a short run, so small lines are uncertain. Give it more work.")
     if "price_note" in result:
         rows += ["", result["price_note"]]
+    if "startup" in result:
+        rows += ["", f"Start-up took {format_cost(result['startup']['total'], 'seconds')} of CPU time "
+                     "before the server listened. It is not counted above."]
+        for line in result["startup"]["lines"]:
+            rows.append(f"  {format_cost(line['cost'], 'seconds'):>8}  "
+                        f"{printable(line['path'])}:{line['line']}  {printable(line['code'])[:100]}")
     if "waiting" in result:
         rows += ["", f"Also spent {format_cost(result['waiting']['total'], 'seconds')} waiting, "
                      "which is not CPU time:"]

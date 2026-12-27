@@ -17,12 +17,14 @@ If a result says that no machine was chosen, ask the user which machine their co
 set_machine. Never choose it for them.
 Costs are CPU time. Waiting for a network, a disk or a database is not in them. For Python it is
 listed separately, and it is often the bigger win.
+If the user has a CPU profile from production, read_profile shows it on their lines without running
+anything.
 Every tool really runs the program, so do not use one that sends, deletes or charges anything."""
 COMMAND_SCHEMA = {
     "type": "array", "items": {"type": "string"}, "minItems": 1,
     "description": 'The command, one word per item: ["python", "app.py"], ["python", "-m", "shop"], '
                    '["node", "app.js"], ["app.ts"], ["go", "run", "."], ["go", "test", "-bench=.", '
-                   '"-benchtime=1000x", "."] or ["cargo", "run"]. No shell syntax, npm or npx.'}
+                   '"-benchtime=1000x", "."] or ["cargo", "run"], ["swift", "run"], ["app.kt"], ["java", "-jar", "app.jar"]. No shell syntax, npm or npx.'}
 DIRECTORY_SCHEMA = {
     "type": "string",
     "description": "Full path of the folder to run it in, inside a git repo. "
@@ -48,7 +50,7 @@ MCP_TOOLS = [
     {"name": "measure", "title": "Find the most expensive lines",
      "description": "Runs a program as it is now, uncommitted edits included, and lists the lines "
                     "that use the most CPU time or memory, and who wrote them. Saves a heatmap page "
-                    "for the user. For Python, JavaScript, TypeScript, Go and Rust. A test command such "
+                    "for the user. For Python, JavaScript, TypeScript, Go, Rust, Swift, Kotlin and Java. A test command such "
                     "as pytest or npm test works, and so do uvicorn app:app, flask run and npm start. For Python it also lists lines that wait.",
      "inputSchema": {
          "type": "object", "required": ["command"], "additionalProperties": False,
@@ -91,12 +93,26 @@ MCP_TOOLS = [
                  "description": "Run today's copy of the script on every commit. Use it for a "
                                 "benchmark that old commits do not have."},
              "timeout_seconds": TIMEOUT_SCHEMA}}},
+    {"name": "read_profile", "title": "Show a profile from a running service",
+     "description": "Takes a CPU profile in the pprof format that another tool made of a running "
+                    "service, such as Go's own, Pyroscope or Datadog, and lists the most expensive "
+                    "lines of this repo in it. Nothing is run.",
+     "inputSchema": {
+         "type": "object", "required": ["profile"], "additionalProperties": False,
+         "properties": {
+             "profile": {"type": "string", "description": "Path of the profile file."},
+             "directory": DIRECTORY_SCHEMA}}},
 ]
 MEASURING_TOOLS = ("measure", "compare", "commits")
 # Said with each result, as the user cannot see what a tool returned.
 SHOW_THE_HEATMAP = ("Show the user the heatmap, even if they did not ask: as a private artifact if your app "
                     "has them, and always give them the file's full path. It contains their source code.")
 for mcp_tool in MCP_TOOLS:
+    if mcp_tool["name"] == "read_profile":
+        # It only reads a file, and saves a page of its own in the git folder.
+        mcp_tool["annotations"] = {"readOnlyHint": False, "destructiveHint": False,
+                                   "idempotentHint": True, "openWorldHint": False}
+        continue
     # The program can do anything, so clients should ask before running it.
     mcp_tool["annotations"] = {"readOnlyHint": False, "destructiveHint": True,
                                "idempotentHint": False, "openWorldHint": True}
@@ -312,6 +328,8 @@ class ToolCall:
         directory = self.arguments.get("directory") or self.usual_directory()
         if not os.path.isdir(directory):
             raise ToolProblem(f"There is no folder {directory}")
+        if self.name == "read_profile":
+            return self.read_profile(directory)
         if self.arguments["command"][0].startswith("-"):
             raise ToolProblem("The command must start with a program or a file")
         with tempfile.TemporaryDirectory(prefix="cost-blame-") as folder:
@@ -359,6 +377,13 @@ class ToolCall:
         if "page" in result:
             report += "\n" + SHOW_THE_HEATMAP
         return report
+
+    def read_profile(self, directory):
+        profile = os.path.abspath(os.path.join(directory, self.arguments["profile"]))
+        answer = self.cost_blame(["read", profile], directory)
+        if "Heatmap:" in answer:
+            answer += "\n" + SHOW_THE_HEATMAP
+        return answer
 
     def compare(self, directory):
         return self.cost_blame(

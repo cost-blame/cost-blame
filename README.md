@@ -5,7 +5,7 @@
 
 <p align="center">
   <a href="https://github.com/cost-blame/cost-blame/actions/workflows/test.yml"><img src="https://github.com/cost-blame/cost-blame/actions/workflows/test.yml/badge.svg" alt="Tests"></a>
-  <img src="https://img.shields.io/badge/works_with-Python_·_TypeScript_·_JavaScript_·_Go_·_Rust-21918c" alt="Works with Python, TypeScript, JavaScript, Go and Rust">
+  <img src="https://img.shields.io/badge/works_with-Python_·_TypeScript_·_JavaScript_·_Go_·_Rust_·_Swift_·_Kotlin_·_Java-21918c" alt="Works with Python, TypeScript, JavaScript, Go, Rust, Swift, Kotlin and Java">
   <img src="https://img.shields.io/badge/dependencies-0-35b779" alt="No dependencies">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-443983" alt="MIT license"></a>
 </p>
@@ -199,13 +199,13 @@ on the same machine, taking turns, and says nothing if it could be noise.
 ```yaml
 # .github/workflows/cost.yml
 on: pull_request
-permissions: { contents: read }
+permissions: { contents: read, pull-requests: write }   # write: to comment the result
 jobs:
   cost:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: cost-blame/cost-blame@v0.3.0
+      - uses: cost-blame/cost-blame@v0.4.0
         with:
           run: python bench.py   # what to measure
           # runs-a-month: 5000000   # with machine: what the change costs a month
@@ -222,14 +222,17 @@ jobs:
 | **Tests** | `git cost-blame pytest` or `git cost-blame npm test` |
 | **Go benchmarks** | `git cost-blame --commits go test -bench=. -benchtime=1000x ./shop` |
 | **Rust** | `git cost-blame --commits cargo run --bin shop` |
+| **Swift** | `git cost-blame --commits swift run` or `app.swift` |
+| **Kotlin, Java** | `git cost-blame app.kt`, `java Main.java` or `java -jar app.jar` |
+| **A profile from production** | `git cost-blame read cpu.pprof` |
 
 ![The same heatmap for TypeScript, Go and Rust](docs/languages.png)
 
 `git cost-blame` and `git cost-blame compare` take the same commands. Python programs use your project's own
 `.venv`.
 
-Time spent inside a library counts toward **your line that called it**. For Python, time spent waiting on a
-network, a database or a sleep is listed too, apart from CPU time.
+Time spent inside a library counts toward **your line that called it**. Time spent waiting on a network,
+a database or a sleep is listed too, apart from CPU time (not yet for JavaScript).
 
 ## Good to know
 

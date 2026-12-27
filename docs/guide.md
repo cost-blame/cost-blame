@@ -99,11 +99,28 @@ It works with what you type during development: `uvicorn`, `flask run`, `fastapi
 because it runs your code in a second process. Gunicorn and other servers with worker processes cannot be
 measured: start the app with one process instead.
 
+**Start-up is counted apart.** For Python and Node, what a server spends before it listens, such as on
+imports, is listed on its own and left out of the lines, the total and the dollars.
+
+## Profiles from a live service
+
+Already have a CPU profile from production in the pprof format, such as one from Go's `pprof`? Show it on
+your lines. Nothing is run:
+
+```sh
+git cost-blame read cpu.pprof
+```
+
+Run it inside the repo the service was built from, with that version checked out, as line numbers must
+match. Files are matched by the end of their path. Only CPU time is shown, not dollars.
+
 ## Waiting
 
-For Python, a run also lists where the program waited: on a network, a database, a file or a sleep. It is
-shown apart from CPU time and never turned into dollars. It covers the main thread, and only moments when
-the whole program was hardly using the CPU. A busy computer can make waits look longer.
+A run also lists where the program waited: on a network, a database, a file or a sleep. It is shown apart
+from CPU time and never turned into dollars. It covers the main thread, and a busy computer can make waits
+look longer. It works for Python, Go, Java and Kotlin, and for Rust and Swift on macOS, not yet for
+JavaScript. A server waiting for its next request is left out; outside Python, a server's waiting is not
+listed at all.
 
 ## Is it safe?
 
@@ -141,6 +158,7 @@ So a line that really takes 30% of the time shows as 28% to 32% in most of them.
 samples on macOS. Tight Python loops of very cheap lines are harder: there we have seen misses of
 7 points on Python 3.13 and 17 on 3.9. Python lines in other threads can miss by about 25 points when one
 library call runs for a long time. Run it yourself: `python3 accuracy/check.py`.
+`python3 accuracy/totals.py` checks that totals match what each program really used.
 
 For memory, cost-blame shows what a line still held at the peak, not everything it ever asked for.
 
@@ -160,6 +178,8 @@ one before it up to four more times each. For small differences, use `compare`.
 | **Python memory** | Uses [memray](https://github.com/bloomberg/memray), which cost-blame sets up by itself the first time. Before Python 3.11, or offline, a slower tracer that comes with Python |
 | **Go** | Uses Go's own profiler, which it switches on without changing your files |
 | **Rust** | Builds with `--release`, then samples every thread that used the CPU, 1000 times a second |
+| **Swift** | Builds for release, then samples as for Rust |
+| **Java, Kotlin** | Uses Flight Recorder, the profiler that comes with the JDK |
 
 Lines are matched between commits by comparing the text, and `git blame` says who wrote them.
 
@@ -176,6 +196,13 @@ The reason is printed next to it. The usual ones:
 
 - Windows and GPUs.
 - A server or app in Docker or on another computer. Start it directly on this one.
+- Swift's optimizer can merge a very simple loop so that its time has no line. It then shows as "Elsewhere".
+- Java and Kotlin totals are estimates, rougher than the others. Recording makes Java use more CPU; that
+  extra is measured on an empty program and taken out, but it varies. For a run of a second or two, the total
+  and dollars can be off by half. Longer runs are closer. Use `compare` to judge a change.
+- Kotlin takes a `.kt` file, or a jar you built: `git cost-blame java -jar app.jar`. Java needs a JDK, 17
+  or later. Gradle and Maven commands are not run for you. A built jar cannot be used with `--commits` or
+  `compare`. The accuracy check above does not cover Swift, Kotlin or Java yet.
 - Programs that yours starts, such as worker processes. In Python they are not counted. In the other
   languages they count toward the total, but not on a line.
 - In web servers and clients, much of the time is Node's own work between your lines, and shows as

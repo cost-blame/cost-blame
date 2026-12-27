@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0 (2026-12-27)
+
+- Swift, Kotlin and Java.
+- Waiting time for Go, Java and Kotlin, and for Rust and Swift on macOS, as for Python.
+- Servers: what starting one costs is shown apart from what its work costs (Python and Node).
+- `git cost-blame read cpu.pprof` shows a CPU profile from a live service on your lines, and agents have it too.
+- The pull request check writes a small heatmap on the pull request when the cost changed.
+
 ## 0.3.0 (2026-12-27)
 
 - Servers: stop one with Ctrl-C and get what was measured, or let `--while "COMMAND"` start it, send it

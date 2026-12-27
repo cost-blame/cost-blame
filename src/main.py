@@ -24,6 +24,8 @@ def main():
         command_machines(arguments[1:])
     elif arguments[0] in COMMITS_WORDS:
         command_commits(arguments[1:])
+    elif arguments[0] == "read":
+        command_read(arguments[1:])
     elif arguments[0] == "compare":
         command_compare(arguments[1:])
     elif arguments[0] == "setup":

@@ -10,14 +10,62 @@ GO_TOKEN = re.compile(
     r"|(?P<main>^func\s+main\s*\(\s*\))"
     r"|(?P<exit>(?<![\w.])os\.Exit\()"
     r"|(?P<signals>\bsignal\.Notify(?:Context)?\()", re.DOTALL | re.MULTILINE)
-GO_IMPORTS = '; import (costBlameOS "os"; costBlamePprof "runtime/pprof"; costBlameSync "sync")'
-GO_WRAPPER = """
+GO_IMPORTS = ('; import (costBlameOS "os"; costBlamePprof "runtime/pprof"; costBlameSync "sync"; '
+              'costBlameRuntime "runtime"; costBlameTime "time"; costBlameStrings "strings"; '
+              'costBlameFmt "fmt"; costBlameUnix "syscall")')
+GO_WRAPPER = r"""
 
 var costBlameFinish costBlameSync.Once
 var costBlameOutput *costBlameOS.File
 
+var costBlameWaits = map[string]int64{}
+var costBlameLock costBlameSync.Mutex
+
+func costBlameCPU() int64 {
+	var used costBlameUnix.Rusage
+	costBlameUnix.Getrusage(costBlameUnix.RUSAGE_SELF, &used)
+	return used.Utime.Nano() + used.Stime.Nano()
+}
+
+// Notes where the main goroutine waits while the program hardly uses the CPU.
+func costBlameWatch() {
+	stacks := make([]byte, 1<<16)
+	clock, cpu := costBlameTime.Now(), costBlameCPU()
+	for {
+		costBlameTime.Sleep(10 * costBlameTime.Millisecond)
+		now, used := costBlameTime.Now(), costBlameCPU()
+		elapsed, busy := now.Sub(clock).Nanoseconds(), used-cpu
+		clock, cpu = now, used
+		if busy*5 >= elapsed {
+			continue
+		}
+		text := string(stacks[:costBlameRuntime.Stack(stacks, true)])
+		for _, goroutine := range costBlameStrings.Split(text, "\n\n") {
+			if costBlameStrings.HasPrefix(goroutine, "goroutine 1 [") {
+				costBlameLock.Lock()
+				costBlameWaits[goroutine[costBlameStrings.Index(goroutine, "\n")+1:]] += elapsed - busy
+				costBlameLock.Unlock()
+			}
+		}
+	}
+}
+
+func costBlameSaveWaits(path string) {
+	costBlameLock.Lock()
+	defer costBlameLock.Unlock()
+	output, err := costBlameOS.Create(path)
+	if err != nil {
+		return
+	}
+	defer output.Close()
+	for stack, waited := range costBlameWaits {
+		costBlameFmt.Fprintf(output, "wait %d\n%s\n", waited, stack)
+	}
+}
+
 func costBlameStop() {
 	costBlameFinish.Do(func() {
+		costBlameSaveWaits(costBlameOutput.Name() + ".waits")
 		costBlamePprof.StopCPUProfile()
 		costBlameOutput.Close()
 	})
@@ -39,6 +87,7 @@ func main() {
 		panic(err)
 	}
 	defer costBlameStop()
+	go costBlameWatch()
 	//watch
 	costBlameMain()
 }
@@ -99,12 +148,25 @@ def measure_go(target, arguments, reader, folder):
              "or log.Fatal outside its main package.")
     with open(profile, "rb") as source:
         samples = read_pprof(source.read(), reader)
+    read_go_waits(profile + ".waits", reader)
     # Go leaves out what ran before main(), and on macOS drops samples of busy threads.
     reader.total = max(reader.total, cpu_seconds)
     if samples < FEW_GO_SAMPLES:
         print(f"cost-blame: only {samples} sample(s), because Go takes 100 a second. Give the "
               "program more work for a useful result.", file=sys.stderr)
     return exit_code
+
+
+def read_go_waits(path, reader):
+    if not os.path.isfile(path):
+        return
+    with open(path, encoding="utf-8", errors="replace") as source:
+        blocks = source.read().split("wait ")[1:]
+    for block in blocks:
+        nanoseconds, _newline, stack = block.partition("\n")
+        calls = [(filename, int(line))
+                 for filename, line in re.findall(r"^\t(.+):(\d+)(?: \+0x\w+)?$", stack, re.MULTILINE)]
+        reader.wait(calls, int(nanoseconds) / 1e9)
 
 
 def refuse_uneven_benchmarks(arguments):
@@ -200,12 +262,30 @@ def wrap_go_code(code, watch_signals=False):
     return (changed + wrapper if has_main else changed), has_main
 
 
+def cpu_value_column(sample_types):
+    """Which of a profile's numbers is CPU time. Returns (column, seconds per unit)."""
+    units = {"nanoseconds": 1e-9, "microseconds": 1e-6, "milliseconds": 1e-3, "seconds": 1.0}
+    timed = [(column, name, unit) for column, (name, unit) in enumerate(sample_types)
+             if unit in units]
+    # A profile from a live service may time waiting too, so CPU time is asked for by name.
+    named = [entry for entry in timed if "cpu" in entry[1].lower()]
+    if not named and len(timed) == 1 and "wall" not in timed[0][1].lower():
+        named = timed
+    if not named:
+        return None
+    column, _name, unit = named[0]
+    return column, units[unit]
+
+
 def read_pprof(data, reader):
-    """Reads a Go CPU profile. Returns how many samples it holds."""
+    """Reads a CPU profile in the pprof format. Returns how many samples it holds."""
     strings, functions, locations, samples, sample_types = [], {}, {}, [], []
-    for field, value in protobuf_fields(gzip.decompress(data)):
+    if data[:2] == b"\x1f\x8b":
+        data = gzip.decompress(data)
+    for field, value in protobuf_fields(data):
         if field == 1:
-            sample_types.append(dict(protobuf_fields(value)).get(2, 0))
+            sample_type = dict(protobuf_fields(value))
+            sample_types.append((sample_type.get(1, 0), sample_type.get(2, 0)))
         elif field == 2:
             samples.append(value)
         elif field == 4:
@@ -222,8 +302,10 @@ def read_pprof(data, reader):
             functions[function.get(1, 0)] = function.get(4, 0)
         elif field == 6:
             strings.append(value.decode("utf-8", "replace"))
-    units = [strings[index] for index in sample_types]
-    time_index = units.index("nanoseconds")
+    column = cpu_value_column([(strings[name], strings[unit]) for name, unit in sample_types])
+    if column is None:
+        fail("that profile has no CPU time in it. Take a CPU profile, not a memory or wall-time one")
+    time_index, seconds_per_unit = column
     count = 0
     for sample in samples:
         location_numbers, values = [], []
@@ -235,7 +317,7 @@ def read_pprof(data, reader):
         for number in location_numbers:
             for function_number, line_number in locations.get(number, []):
                 calls.append((strings[functions.get(function_number, 0)], line_number))
-        seconds = values[time_index] / 1e9
+        seconds = values[time_index] * seconds_per_unit
         count += values[0]
         reader.total += seconds
         reader.charge(calls, seconds)

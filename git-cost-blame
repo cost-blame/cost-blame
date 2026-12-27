@@ -5,10 +5,12 @@
   git cost-blame --commits 5 app.py      heatmap across the last 5 commits
   git cost-blame compare app.py          compare your edit with the last commit
   git cost-blame uvicorn app:app         a server: use it, then press Ctrl-C
+  git cost-blame read cpu.pprof          a CPU profile taken from a live service
   git cost-blame machine                 choose the machine for dollar estimates
   git cost-blame setup                   add it to your coding agents
 
-Runs your program for real. Also: app.ts, app.js, go run ., go test, cargo run.
+Runs your program for real. Also: app.ts, app.js, go run ., go test, cargo run, swift run, app.kt,
+java -jar app.jar.
 
 Options go before the program:
   --machine m7i.large              dollars on that machine, just this once
@@ -39,6 +41,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import statistics
 import subprocess
 import sys
@@ -53,10 +56,13 @@ import warnings
 import zipfile
 from collections import defaultdict
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 MCP_SERVER_INFO = {"name": "cost-blame", "version": VERSION}
 GITHUB_REPO = "cost-blame/cost-blame"
 SAMPLE_SECONDS = 0.005
+# How macOS is asked about a TCP socket, and what it answers for one that is listening.
+MAC_TCP_CONNECTION_INFO = 0x106
+TCP_LISTEN_STATE = 1
 LINE_TIMING_NANOSECONDS = 500_000
 MOST_LINES_TIMED = 2000
 LONG_LINE_NANOSECONDS = 100_000
@@ -703,10 +709,33 @@ class CpuMeter:
         self.line_timer = LineTimer(paths, self._split_between_lines)
         self.threads = ThreadSampler(paths, self)
         self.uses_thread_clock = False
+        self.startup = None  # what was spent before the program listened for connections
+        self.original_listen = socket.socket.listen
+
+    def _note_listening(self):
+        if self.startup is None:
+            used = (cpu_nanoseconds() - self.process_time_at_start) / 1e9
+            self.startup = (used, dict(self.cost_by_line))
+
+    def _watch_for_listening(self):
+        """Notes the moment a server begins to listen.
+
+        A sample cannot be relied on for this: while the main thread waits, it may not run for half
+        a second, and other threads have answered many requests by then.
+        """
+        original, note = self.original_listen, self._note_listening
+
+        def listen(listener, *arguments):
+            original(listener, *arguments)
+            if listener.family in (socket.AF_INET, socket.AF_INET6):
+                note()
+
+        socket.socket.listen = listen
 
     def start(self):
         self.process_time_at_start = cpu_nanoseconds()
         self.threads.start()
+        self._watch_for_listening()
         self.last_cpu_time = cpu_nanoseconds() / 1e9
         signal.signal(signal.SIGPROF, self._sample)
         signal.setitimer(signal.ITIMER_PROF, SAMPLE_SECONDS, SAMPLE_SECONDS)
@@ -725,6 +754,8 @@ class CpuMeter:
                 # Timing slows down every call a library makes, so do not stay in one.
                 self.line_timer.finish_early()
             return
+        if self.startup is None:
+            self._note_if_listening()
         # Weight by elapsed CPU time: one long C call delivers only one signal.
         now = self._main_cpu_seconds()
         elapsed = now - self.last_cpu_time
@@ -744,6 +775,13 @@ class CpuMeter:
             wanted_nanoseconds = int(3 * elapsed * 1e9)
         clock = time.thread_time_ns if self.uses_thread_clock else None
         self.line_timer.start(repo_frame, wanted_nanoseconds, clock=clock)
+
+    def _note_if_listening(self):
+        # For servers that listen without Python's own sockets, such as uvicorn with uvloop.
+        before = self._main_cpu_seconds()
+        if has_listening_socket():
+            self._note_listening()
+        self.last_cpu_time += self._main_cpu_seconds() - before  # the look is not the program's
 
     def _main_cpu_seconds(self):
         return time.thread_time() if self.uses_thread_clock else cpu_nanoseconds() / 1e9
@@ -780,6 +818,7 @@ class CpuMeter:
 
     def stop(self):
         signal.setitimer(signal.ITIMER_PROF, 0)
+        socket.socket.listen = self.original_listen
         signal.signal(signal.SIGPROF, signal.SIG_IGN)
         if self.line_timer.active:
             self.line_timer.finish_early()
@@ -947,22 +986,24 @@ class WaitWatcher:
                 self.seconds_by_line[line] += elapsed - used
 
     def report(self, root):
-        """The lines that waited, longest first. None if there was too little waiting to matter."""
-        total = sum(self.seconds_by_line.values())
-        if total < WAITING_WORTH_REPORTING:
-            return None
-        lines = []
-        ordered = sorted(self.seconds_by_line.items(), key=lambda item: -item[1])
-        for (path, number), seconds in ordered[:LINES_AFTER_COMPARE]:
-            try:
-                with open(os.path.join(root, path), encoding="utf-8", errors="replace") as source:
-                    code = split_lines(source.read())[number - 1].strip()
-            except (OSError, IndexError):
-                continue
-            lines.append({"path": path, "line": number, "seconds": seconds, "code": code})
-        return {"total": total, "lines": lines}
+        return waiting_report(root, self.seconds_by_line)
 
 
+def waiting_report(root, seconds_by_line):
+    """The lines that waited, longest first. None if there was too little waiting to matter."""
+    total = sum(seconds_by_line.values())
+    if total < WAITING_WORTH_REPORTING:
+        return None
+    lines = []
+    ordered = sorted(seconds_by_line.items(), key=lambda item: -item[1])
+    for (path, number), seconds in ordered[:LINES_AFTER_COMPARE]:
+        try:
+            with open(os.path.join(root, path), encoding="utf-8", errors="replace") as source:
+                code = split_lines(source.read())[number - 1].strip()
+        except (OSError, IndexError):
+            continue
+        lines.append({"path": path, "line": number, "seconds": seconds, "code": code})
+    return {"total": total, "lines": lines}
 @contextlib.contextmanager
 def memray_folder_on_path():
     """Lets Python find memray in cost-blame's own folder, away from the project's packages."""
@@ -1335,6 +1376,7 @@ def measured_run(arguments):
             refuse_code_from(options.copy_of)
         # --commits leaves out failed runs: half a run would look like a cheap commit.
         if succeeded or not options.copy_of:
+            meter.is_server_run = options.stopped_is_done or stopped_by is not None
             if options.hide_script:
                 # Its line numbers are today's, so they must not be matched to old code.
                 meter.cost_by_line = {
@@ -1390,6 +1432,8 @@ def result_for_json(result, limit=MOST_LINES_REPORTED):
         answer["dollars_note"] = result["price_note"]
     if "note" in result:
         answer["note"] = result["note"]
+    if "startup" in result:
+        answer["startup"] = result["startup"]
     if "waiting" in result:
         answer["waiting"] = result["waiting"]
     if "page" in result:
@@ -1463,6 +1507,32 @@ def is_listening(port):
             return True
     except OSError:
         return False
+
+
+def is_listening_socket(descriptor):
+    """Whether this open file of ours is a socket that waits for connections."""
+    try:
+        if not stat.S_ISSOCK(os.fstat(descriptor).st_mode):
+            return False
+        # A copy, so that closing it leaves the program's own socket open.
+        with socket.socket(fileno=os.dup(descriptor)) as copy:
+            is_internet = copy.family in (socket.AF_INET, socket.AF_INET6)
+            if not is_internet or copy.type != socket.SOCK_STREAM:
+                return False
+            if sys.platform == "darwin":
+                state = copy.getsockopt(socket.IPPROTO_TCP, MAC_TCP_CONNECTION_INFO, 112)[0]
+                return state == TCP_LISTEN_STATE
+            return copy.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) == 1
+    except OSError:
+        return False
+
+
+def has_listening_socket():
+    """Whether this program now waits for connections, so its start-up is over."""
+    # Making a socket object applies this setting to it, which would change the program's own.
+    if socket.getdefaulttimeout() is not None:
+        return False
+    return any(is_listening_socket(int(name)) for name in os.listdir("/dev/fd"))
 
 
 def process_and_children(process_id):
@@ -1773,7 +1843,7 @@ GO_FLAGS_REFUSED = {"-C", "-exec", "-o", "-overlay", "-toolexec"}
 FEW_GO_SAMPLES = 20
 UNSUPPORTED_RUNNERS = {
     "npm", "npx", "yarn", "pnpm", "bun", "deno", "tsx", "ts-node", "uv", "uvx", "poetry", "make",
-    "java", "ruby", "docker"}
+    "gradle", "gradlew", "mvn", "mvnw", "ruby", "docker"}
 
 
 def language_of(target):
@@ -1786,6 +1856,10 @@ def language_of(target):
         return "go"
     if target == "cargo":
         return "rust"
+    if target == "swift" or target.endswith(".swift"):
+        return "swift"
+    if target == "java" or target.endswith(".kt"):
+        return "jvm"
     if os.path.isdir(target):
         if os.path.isfile(os.path.join(target, "Cargo.toml")):
             fail("for Rust, type what you would normally run, such as: git cost-blame cargo run")
@@ -1803,7 +1877,7 @@ NODE_FLAGS_WITH_VALUE = {
 def script_among(target, arguments):
     """The script file in a command such as `node --flag app.js`, or None if there is none."""
     language = language_of(target)
-    if language == "python" or target.endswith((*JAVASCRIPT_ENDINGS, ".go")):
+    if language == "python" or target.endswith((*JAVASCRIPT_ENDINGS, ".go", ".swift", ".kt")):
         return target
     if language == "node":
         endings = JAVASCRIPT_ENDINGS
@@ -1835,6 +1909,17 @@ class ProfileReader:
         self.source_files = set()  # every file whose code ran, wherever it is
         self.checkout = None  # during --commits: the user's own files, which must not be run
         self.scratch = None  # during --commits: a folder shared by all its runs
+        self.startup = None  # what was spent before the program listened for connections
+        self.is_server_run = False
+        self.waiting_by_line = defaultdict(float)
+
+    def wait(self, calls, seconds):
+        """Notes time the program waited, on the innermost line of the repo."""
+        for filename, line_number in calls:
+            path = self.paths.lookup(filename)
+            if path is not None and line_number:
+                self.waiting_by_line[(path, line_number)] += seconds
+                return
 
     def charge(self, calls, seconds):
         """Bills the innermost line of the repo. calls: [(filename, line)], innermost first."""
@@ -1861,7 +1946,8 @@ def run_other_language(language, options, paths, destination, history_path, mach
             fail(f"no such script: {script}")
         script_path = paths.lookup(os.path.realpath(script))
     reader = ProfileReader(paths)
-    measure = {"node": measure_node, "go": measure_go, "rust": measure_rust}[language]
+    measure = {"node": measure_node, "go": measure_go, "rust": measure_rust,
+               "swift": measure_swift, "jvm": measure_jvm}[language]
     reader.checkout = options.copy_of
     reader.scratch = options.scratch
     folder = os.path.realpath(tempfile.mkdtemp(prefix="cost-blame-run-", dir=options.scratch))
@@ -1869,6 +1955,7 @@ def run_other_language(language, options, paths, destination, history_path, mach
         exit_code = measure(options.target, options.target_arguments, reader, folder)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
+    reader.is_server_run = options.stopped_is_done or exit_code in (130, 143)
     if options.stopped_is_done and exit_code in (130, 143):
         exit_code = 0  # --while stopped it
     if options.copy_of:
@@ -1881,6 +1968,9 @@ def run_other_language(language, options, paths, destination, history_path, mach
             if path != script_path}
         script_path = None
     reader.total = max(reader.total, sum(reader.cost_by_line.values()))
+    # A server that waits for its next request is not slow, so its waiting is left out.
+    if not reader.is_server_run:
+        reader.waiting = waiting_report(paths.root, reader.waiting_by_line)
     reader.is_rough = language == "go" and reader.total < SHORT_GO_RUN
     save_profile(reader, paths.root, destination, history_path, "cpu", version, script_path,
                  options, machine)
@@ -1931,6 +2021,22 @@ def find_program(name, hint):
 NODE_HOOK = """\
 const fs = require("node:fs"), path = require("node:path");
 const { threadId } = require("node:worker_threads");
+const net = require("node:net"), vm = require("node:vm");
+const listen = net.Server.prototype.listen;
+let isListening = false;
+function noteStartupIsOver() {
+  if (isListening) return;
+  isListening = true;
+  // Compiling a function puts its name in V8's log, with the time.
+  vm.runInThisContext("(function costBlameListening() {})()");
+  const usage = process.cpuUsage();
+  const file = path.join(__dirname, `ready-${process.pid}.txt`);
+  try { fs.writeFileSync(file, String(usage.user + usage.system)); } catch {}
+}
+net.Server.prototype.listen = function (...options) {
+  this.once("listening", noteStartupIsOver);
+  return listen.apply(this, options);
+};
 process.on("exit", () => {
   if (!process.threadCpuUsage) return;
   const usage = process.threadCpuUsage();
@@ -2046,12 +2152,19 @@ def measure_node(target, arguments, reader, folder):
                 threads_known += 1
         if threads_known < len(logs):
             cpu_seconds = None  # a thread was stopped before it could say how much it used
+        ready_path = os.path.join(folder, f"ready-{process_id}.txt")
+        if os.path.isfile(ready_path):
+            with open(ready_path) as source:
+                reader.startup = [int(source.read()) / 1e6, defaultdict(float)]
         charge_v8_logs(logs, cpu_seconds, reader)
     billed = sum(reader.cost_by_line.values())
     if billed > reader.total:
         # Those threads also waited for the CPU. The system knows what the program used.
         for line in reader.cost_by_line:
             reader.cost_by_line[line] *= reader.total / billed
+        if reader.startup is not None:
+            for line in reader.startup[1]:
+                reader.startup[1][line] *= reader.total / billed
     return exit_code
 
 
@@ -2085,14 +2198,30 @@ def charge_v8_logs(logs, cpu_seconds, reader):
         if running_seconds > left_for_running:
             # Other programs had the CPU for part of the time.
             running_share = left_for_running / running_seconds
+    listening_at = [log.listening_at for log in logs if log.listening_at is not None]
     for tick in running:
         seconds = tick["elapsed"] / 1e6 * running_share
         if tick["state"] == V8_WRITING_LOG:
             reader.total = max(0.0, reader.total - seconds)
+            if reader.startup is not None and is_before_listening(tick, listening_at):
+                reader.startup[0] = max(0.0, reader.startup[0] - seconds)
         else:
-            reader.charge(tick["calls"], seconds)
+            charge_tick(reader, tick, seconds, listening_at)
     for tick in in_system:
-        reader.charge(tick["calls"], tick["elapsed"] / 1e6 * system_share)
+        charge_tick(reader, tick, tick["elapsed"] / 1e6 * system_share, listening_at)
+
+
+def is_before_listening(tick, listening_at):
+    return bool(listening_at) and tick["time"] < min(listening_at)
+
+
+def charge_tick(reader, tick, seconds, listening_at):
+    reader.charge(tick["calls"], seconds)
+    if reader.startup is not None and is_before_listening(tick, listening_at):
+        startup_only = ProfileReader(reader.paths)
+        startup_only.charge(tick["calls"], seconds)
+        for line, cost in startup_only.cost_by_line.items():
+            reader.startup[1][line] += cost
 
 
 def unescape_v8(text):
@@ -2109,6 +2238,7 @@ class V8Log:
 
     def __init__(self):
         self.ticks = []
+        self.listening_at = None  # microseconds, when a server began to listen
         self.files = set()
         self.scripts = {}
         self.script_of_function = {}
@@ -2133,6 +2263,8 @@ class V8Log:
             self._read_tick(fields)
         elif event == "code-creation":
             function = fields[7] if len(fields) > 8 else None
+            if "costBlameListening" in fields[6] and self.listening_at is None:
+                self.listening_at = int(fields[3])
             is_bytecode = fields[-1] == "~"
             self._add_code(int(fields[4], 16), int(fields[5]), function, is_bytecode)
         elif event == "code-source-info":
@@ -2371,14 +2503,62 @@ GO_TOKEN = re.compile(
     r"|(?P<main>^func\s+main\s*\(\s*\))"
     r"|(?P<exit>(?<![\w.])os\.Exit\()"
     r"|(?P<signals>\bsignal\.Notify(?:Context)?\()", re.DOTALL | re.MULTILINE)
-GO_IMPORTS = '; import (costBlameOS "os"; costBlamePprof "runtime/pprof"; costBlameSync "sync")'
-GO_WRAPPER = """
+GO_IMPORTS = ('; import (costBlameOS "os"; costBlamePprof "runtime/pprof"; costBlameSync "sync"; '
+              'costBlameRuntime "runtime"; costBlameTime "time"; costBlameStrings "strings"; '
+              'costBlameFmt "fmt"; costBlameUnix "syscall")')
+GO_WRAPPER = r"""
 
 var costBlameFinish costBlameSync.Once
 var costBlameOutput *costBlameOS.File
 
+var costBlameWaits = map[string]int64{}
+var costBlameLock costBlameSync.Mutex
+
+func costBlameCPU() int64 {
+	var used costBlameUnix.Rusage
+	costBlameUnix.Getrusage(costBlameUnix.RUSAGE_SELF, &used)
+	return used.Utime.Nano() + used.Stime.Nano()
+}
+
+// Notes where the main goroutine waits while the program hardly uses the CPU.
+func costBlameWatch() {
+	stacks := make([]byte, 1<<16)
+	clock, cpu := costBlameTime.Now(), costBlameCPU()
+	for {
+		costBlameTime.Sleep(10 * costBlameTime.Millisecond)
+		now, used := costBlameTime.Now(), costBlameCPU()
+		elapsed, busy := now.Sub(clock).Nanoseconds(), used-cpu
+		clock, cpu = now, used
+		if busy*5 >= elapsed {
+			continue
+		}
+		text := string(stacks[:costBlameRuntime.Stack(stacks, true)])
+		for _, goroutine := range costBlameStrings.Split(text, "\n\n") {
+			if costBlameStrings.HasPrefix(goroutine, "goroutine 1 [") {
+				costBlameLock.Lock()
+				costBlameWaits[goroutine[costBlameStrings.Index(goroutine, "\n")+1:]] += elapsed - busy
+				costBlameLock.Unlock()
+			}
+		}
+	}
+}
+
+func costBlameSaveWaits(path string) {
+	costBlameLock.Lock()
+	defer costBlameLock.Unlock()
+	output, err := costBlameOS.Create(path)
+	if err != nil {
+		return
+	}
+	defer output.Close()
+	for stack, waited := range costBlameWaits {
+		costBlameFmt.Fprintf(output, "wait %d\n%s\n", waited, stack)
+	}
+}
+
 func costBlameStop() {
 	costBlameFinish.Do(func() {
+		costBlameSaveWaits(costBlameOutput.Name() + ".waits")
 		costBlamePprof.StopCPUProfile()
 		costBlameOutput.Close()
 	})
@@ -2400,6 +2580,7 @@ func main() {
 		panic(err)
 	}
 	defer costBlameStop()
+	go costBlameWatch()
 	//watch
 	costBlameMain()
 }
@@ -2460,12 +2641,25 @@ def measure_go(target, arguments, reader, folder):
              "or log.Fatal outside its main package.")
     with open(profile, "rb") as source:
         samples = read_pprof(source.read(), reader)
+    read_go_waits(profile + ".waits", reader)
     # Go leaves out what ran before main(), and on macOS drops samples of busy threads.
     reader.total = max(reader.total, cpu_seconds)
     if samples < FEW_GO_SAMPLES:
         print(f"cost-blame: only {samples} sample(s), because Go takes 100 a second. Give the "
               "program more work for a useful result.", file=sys.stderr)
     return exit_code
+
+
+def read_go_waits(path, reader):
+    if not os.path.isfile(path):
+        return
+    with open(path, encoding="utf-8", errors="replace") as source:
+        blocks = source.read().split("wait ")[1:]
+    for block in blocks:
+        nanoseconds, _newline, stack = block.partition("\n")
+        calls = [(filename, int(line))
+                 for filename, line in re.findall(r"^\t(.+):(\d+)(?: \+0x\w+)?$", stack, re.MULTILINE)]
+        reader.wait(calls, int(nanoseconds) / 1e9)
 
 
 def refuse_uneven_benchmarks(arguments):
@@ -2561,12 +2755,30 @@ def wrap_go_code(code, watch_signals=False):
     return (changed + wrapper if has_main else changed), has_main
 
 
+def cpu_value_column(sample_types):
+    """Which of a profile's numbers is CPU time. Returns (column, seconds per unit)."""
+    units = {"nanoseconds": 1e-9, "microseconds": 1e-6, "milliseconds": 1e-3, "seconds": 1.0}
+    timed = [(column, name, unit) for column, (name, unit) in enumerate(sample_types)
+             if unit in units]
+    # A profile from a live service may time waiting too, so CPU time is asked for by name.
+    named = [entry for entry in timed if "cpu" in entry[1].lower()]
+    if not named and len(timed) == 1 and "wall" not in timed[0][1].lower():
+        named = timed
+    if not named:
+        return None
+    column, _name, unit = named[0]
+    return column, units[unit]
+
+
 def read_pprof(data, reader):
-    """Reads a Go CPU profile. Returns how many samples it holds."""
+    """Reads a CPU profile in the pprof format. Returns how many samples it holds."""
     strings, functions, locations, samples, sample_types = [], {}, {}, [], []
-    for field, value in protobuf_fields(gzip.decompress(data)):
+    if data[:2] == b"\x1f\x8b":
+        data = gzip.decompress(data)
+    for field, value in protobuf_fields(data):
         if field == 1:
-            sample_types.append(dict(protobuf_fields(value)).get(2, 0))
+            sample_type = dict(protobuf_fields(value))
+            sample_types.append((sample_type.get(1, 0), sample_type.get(2, 0)))
         elif field == 2:
             samples.append(value)
         elif field == 4:
@@ -2583,8 +2795,10 @@ def read_pprof(data, reader):
             functions[function.get(1, 0)] = function.get(4, 0)
         elif field == 6:
             strings.append(value.decode("utf-8", "replace"))
-    units = [strings[index] for index in sample_types]
-    time_index = units.index("nanoseconds")
+    column = cpu_value_column([(strings[name], strings[unit]) for name, unit in sample_types])
+    if column is None:
+        fail("that profile has no CPU time in it. Take a CPU profile, not a memory or wall-time one")
+    time_index, seconds_per_unit = column
     count = 0
     for sample in samples:
         location_numbers, values = [], []
@@ -2596,7 +2810,7 @@ def read_pprof(data, reader):
         for number in location_numbers:
             for function_number, line_number in locations.get(number, []):
                 calls.append((strings[functions.get(function_number, 0)], line_number))
-        seconds = values[time_index] / 1e9
+        seconds = values[time_index] * seconds_per_unit
         count += values[0]
         reader.total += seconds
         reader.charge(calls, seconds)
@@ -2681,7 +2895,8 @@ static void add_text(const char *format, unsigned long long value) {
   text_length += snprintf(text + text_length, sizeof text - text_length, format, value);
 }
 
-static void write_sample(uint64_t nanoseconds, const uintptr_t *frames, int count) {
+static void write_sample(const char *kind, uint64_t nanoseconds, const uintptr_t *frames, int count) {
+  add_text(kind, 0);
   add_text("%llu", nanoseconds);
   for (int i = 0; i < count; i++) add_text(" %llx", frames[i]);
   add_text("\n", 0);
@@ -2757,6 +2972,28 @@ static uint64_t cpu_time_of(thread_act_t thread) {
          (info.user_time.microseconds + (uint64_t)info.system_time.microseconds) * 1000ULL;
 }
 
+static uint64_t clock_nanoseconds(clockid_t clock) {
+  struct timespec now;
+  clock_gettime(clock, &now);
+  return now.tv_sec * 1000000000ULL + now.tv_nsec;
+}
+
+/* Where the main thread waits, while the program hardly uses the CPU. */
+static void look_for_waiting(thread_act_t main_thread, uintptr_t *frames) {
+  static uint64_t clock, used;
+  uint64_t now = clock_nanoseconds(CLOCK_MONOTONIC);
+  if (clock && now - clock < 10000000) return;
+  uint64_t cpu = clock_nanoseconds(CLOCK_PROCESS_CPUTIME_ID);
+  uint64_t elapsed = now - clock, busy = cpu - used;
+  int is_waiting = clock && busy * 5 < elapsed;
+  clock = now;
+  used = cpu;
+  if (!is_waiting || thread_suspend(main_thread)) return;
+  int count = stack_of(main_thread, frames);
+  thread_resume(main_thread);
+  if (count) write_sample("w ", elapsed - busy, frames, count);
+}
+
 static void *sample_threads(void *unused) {
   static struct { thread_act_t thread; uint64_t used; int seen; } known[MOST_THREADS];
   static uintptr_t frames[MOST_FRAMES + 2];
@@ -2768,6 +3005,7 @@ static void *sample_threads(void *unused) {
     mach_msg_type_number_t thread_count;
     if (task_threads(mach_task_self(), &threads, &thread_count)) continue;
     round++;
+    if (thread_count && threads[0] != self) look_for_waiting(threads[0], frames);
     for (mach_msg_type_number_t i = 0; i < thread_count; i++) {
       thread_act_t thread = threads[i];
       int slot = 0;
@@ -2790,7 +3028,7 @@ static void *sample_threads(void *unused) {
       int count = stack_of(thread, frames);
       thread_resume(thread);
       if (count == 0) continue;
-      write_sample(used - known[slot].used, frames, count);
+      write_sample("", used - known[slot].used, frames, count);
       known[slot].used = used;
     }
     mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)threads,
@@ -2926,7 +3164,7 @@ static void *sample_threads(void *unused) {
       while ((waited = sem_timedwait(&recorded, &deadline)) && errno == EINTR) {}
       wanted = 0;
       if (waited) continue;
-      write_sample(used - known[slot].used, frames, frame_count);
+      write_sample("", used - known[slot].used, frames, frame_count);
       known[slot].used = used + handler_time;
       tool_time += handler_time;
     }
@@ -2988,6 +3226,13 @@ def measure_rust(_target, arguments, reader, folder):
     split = arguments.index("--") if "--" in arguments else len(arguments)
     flags, program_arguments = arguments[1:split], arguments[split + 1:]
 
+    library = build_sampler(compiler, folder)
+    executable, cargo_variables = build_rust([cargo, *toolchain], flags, reader)
+    return run_sampled(library, executable, program_arguments, cargo_variables, reader, folder)
+
+
+def build_sampler(compiler, folder):
+    """Compiles the sampler, which works for any compiled program with line numbers."""
     library = os.path.join(folder, "sampler.so")
     sampler_code = os.path.join(folder, "sampler.c")
     with open(sampler_code, "w") as output:
@@ -2998,12 +3243,13 @@ def measure_rust(_target, arguments, reader, folder):
         capture_output=True, encoding="utf-8", errors="replace")
     if compiled.returncode != 0:
         fail(f"could not build the sampler: {compiled.stderr.strip()}")
+    return library
 
-    executable, cargo_variables = build_rust([cargo, *toolchain], flags, reader)
+
+def run_sampled(library, executable, program_arguments, variables, reader, folder):
     profile = os.path.join(folder, "samples.txt")
     preload = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
-    environment = {**os.environ, **cargo_variables, preload: library,
-                   "COST_BLAME_PROFILE": profile}
+    environment = {**os.environ, **variables, preload: library, "COST_BLAME_PROFILE": profile}
     exit_code, reader.total = run_program([executable, *program_arguments], environment)
     read_rust_samples(profile, executable, exit_code, reader)
     return exit_code
@@ -3100,17 +3346,21 @@ def read_rust_samples(profile, executable, exit_code, reader):
     if is_finished:
         sampler_seconds = int(lines.pop().split()[1]) / 1e9
         reader.total = max(0.0, reader.total - sampler_seconds)
+    waits = []
     for line in lines[1:]:
         fields = line.split(" ")
-        if len(fields) > 1:
+        if fields[0] == "w" and len(fields) > 2:
+            waits.append((int(fields[1]), [int(field, 16) for field in fields[2:]]))
+        elif len(fields) > 1:
             samples.append((int(fields[0]), [int(field, 16) for field in fields[1:]]))
     if not is_finished and samples:
         samples.pop()  # cut off when the program was stopped
-    addresses = sorted({address for _cost, frames in samples for address in frames})
+    addresses = sorted({address for _cost, frames in samples + waits for address in frames})
     calls_at = rust_lines(executable, load_address, addresses, os.path.dirname(profile))
-    for nanoseconds, frames in samples:
-        calls = [call for address in frames for call in calls_at.get(address, [])]
-        reader.charge(calls, nanoseconds / 1e9)
+    for found, record in ((samples, reader.charge), (waits, reader.wait)):
+        for nanoseconds, frames in found:
+            calls = [call for address in frames for call in calls_at.get(address, [])]
+            record(calls, nanoseconds / 1e9)
     for calls in calls_at.values():
         reader.source_files.update(filename for filename, _line in calls)
 
@@ -3177,8 +3427,295 @@ def refuse_code_from(checkout):
                  "(often caused by `pip install -e` or PYTHONPATH)")
 
 
+# ---- Swift ----
+#
+# Built with line numbers, then measured with the same sampler as Rust.
+
+SWIFT_FLAGS_WITH_VALUE = ("-c", "--configuration", "--package-path", "-Xswiftc", "-Xcc",
+                          "-Xlinker", "--triple", "--sdk", "--toolchain", "--jobs", "-j")
+
+
+def measure_swift(target, arguments, reader, folder):
+    swift = find_program("swift", "It comes with Xcode, or from swift.org.")
+    compiler = find_program("cc", "Swift needs a C compiler too.")
+    library = build_sampler(compiler, folder)
+    if target.endswith(".swift"):
+        executable = build_swift_file(target, reader, folder)
+        program_arguments = arguments
+    elif arguments[:1] == ["run"]:
+        executable, program_arguments = build_swift_package(swift, arguments[1:], reader)
+    else:
+        fail("for Swift, use `swift run` or a .swift file, such as: git cost-blame swift run")
+    return run_sampled(library, executable, program_arguments, {}, reader, folder)
+
+
+def build_swift_file(script, reader, folder):
+    compiler = find_program("swiftc", "It comes with Xcode, or from swift.org.")
+    if reader.checkout:
+        refuse_files_from(reader.checkout, [os.path.realpath(script)])
+    object_file = os.path.join(folder, "program.o")
+    executable = os.path.join(folder, "program")
+    # In two steps, as the line numbers are read from the object file, which must stay.
+    for command in ([compiler, "-O", "-g", "-wmo", "-c", os.path.abspath(script), "-o", object_file],
+                    [compiler, "-g", object_file, "-o", executable]):
+        if subprocess.run(command, stdout=sys.stderr).returncode != 0:
+            fail("swiftc could not build it")
+    return executable
+
+
+def split_swift_run(arguments):
+    """Splits what follows `swift run` into (flags, product, program arguments)."""
+    index = 0
+    while index < len(arguments) and arguments[index].startswith("-"):
+        index += 2 if arguments[index] in SWIFT_FLAGS_WITH_VALUE else 1
+    product = arguments[index] if index < len(arguments) else None
+    return arguments[:index], product, arguments[index + 1:]
+
+
+def build_swift_package(swift, arguments, reader):
+    """Builds the optimized program outside the user's folder. Returns it and its arguments."""
+    flags, product, program_arguments = split_swift_run(arguments)
+    if not any(flag == "-c" or flag.startswith("--configuration") for flag in flags):
+        print("cost-blame: measuring the release build, as debug builds are far slower",
+              file=sys.stderr)
+        flags = ["-c", "release", *flags]
+    workspace = swift_package_folder(flags)
+    if reader.checkout:
+        refuse_files_from(reader.checkout, [os.path.join(workspace, "Package.swift")])
+    # One build folder for each copy of a project, as with Rust. Every swift command is told it,
+    # or it would make a .build folder in the project.
+    build_folder = rust_target_folder(workspace, reader.scratch if reader.checkout else None)
+    described = subprocess.run(
+        [swift, "package", "--package-path", workspace, "--scratch-path", build_folder, "describe",
+         "--type", "json"], capture_output=True, encoding="utf-8")
+    if described.returncode != 0:
+        fail(f"swift could not read the package: {described.stderr.strip()}")
+    package = json.loads(described.stdout)
+    if product is None:
+        programs = [target["name"] for target in package["targets"] if target["type"] == "executable"]
+        if len(programs) != 1:
+            fail("which program? Name it, as with swift run NAME")
+        product = programs[0]
+    command = [swift, "build", "--scratch-path", build_folder, *flags, "-Xswiftc", "-g"]
+    resolved_path = os.path.join(workspace, "Package.resolved")
+    had_resolved = os.path.lexists(resolved_path)
+    try:
+        built = subprocess.run([*command, "--product", product], stdout=sys.stderr)
+    finally:
+        if not had_resolved and os.path.exists(resolved_path):
+            os.remove(resolved_path)  # swift just made it, and nobody asked for it
+    if built.returncode != 0:
+        fail("swift could not build it")
+    shown = subprocess.run([*command, "--show-bin-path"], capture_output=True, encoding="utf-8")
+    return os.path.join(shown.stdout.strip(), product), program_arguments
+
+
+def swift_package_folder(flags):
+    """The folder with Package.swift: the one named, or this one, or one above it."""
+    for index, flag in enumerate(flags):
+        if flag == "--package-path" and index + 1 < len(flags):
+            return os.path.abspath(flags[index + 1])
+        if flag.startswith("--package-path="):
+            return os.path.abspath(flag.split("=", 1)[1])
+    folder = os.getcwd()
+    while not os.path.isfile(os.path.join(folder, "Package.swift")):
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            fail("there is no Package.swift here")
+        folder = parent
+    return folder
+# ---- Kotlin and Java ----
+#
+# Run with the profiler that comes with Java, Flight Recorder. It names classes rather than files,
+# so the repo's sources are read to learn which file holds which class.
+
+SOURCE_ENDINGS = (".kt", ".java")
+JVM_PACKAGE = re.compile(r"^\s*package\s+([\w.]+)", re.MULTILINE)
+JVM_TYPE = re.compile(r"\b(?:class|object|interface|record|enum)\s+([A-Z_]\w*)")
+JVM_FILE_NAME = re.compile(r'@file\s*:\s*JvmName\(\s*"(\w+)"\s*\)')
+# The ways a Java program waits, each recorded with the line it waited on.
+JFR_WAITS = ("jdk.ThreadSleep", "jdk.SocketRead", "jdk.FileRead", "jdk.ThreadPark",
+             "jdk.JavaMonitorWait")
+# Kept light, as what recording uses is Java's own work and not the program's.
+JFR_SAMPLING = ",".join(["settings=default", "jdk.ExecutionSample#period=10ms",
+                         *(f"{event}#threshold=1ms" for event in JFR_WAITS)])
+JFR_DURATION = re.compile(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?")
+
+
+class JvmSources:
+    """Which file of the repo each class comes from."""
+
+    def __init__(self, root):
+        self.files_by_class = defaultdict(set)
+        self.line_counts = {}
+        listed = git("-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+        for path in listed.split("\0"):
+            full_path = os.path.join(root, path)
+            if not path.endswith(SOURCE_ENDINGS) or not os.path.isfile(full_path):
+                continue
+            with open(full_path, encoding="utf-8", errors="replace") as source:
+                code = source.read()
+            self.line_counts[full_path] = len(split_lines(code))
+            package = JVM_PACKAGE.search(code)
+            prefix = package[1].replace(".", "/") + "/" if package else ""
+            names = set(JVM_TYPE.findall(code))
+            if path.endswith(".kt"):
+                # Functions outside any class are put in a class named after the file.
+                stem = os.path.basename(path)[:-len(".kt")]
+                named = JVM_FILE_NAME.search(code)
+                names.add(named[1] if named else stem[:1].upper() + stem[1:] + "Kt")
+            for name in names:
+                self.files_by_class[prefix + name].add(full_path)
+
+    def frame(self, class_name, line_number):
+        """(file, line) for one frame of a stack, or None if it is not the repo's."""
+        files = self.files_by_class.get(class_name.split("$")[0])
+        if not files or len(files) != 1:
+            return None
+        full_path = next(iter(files))
+        # Kotlin numbers the lines of code it copied in from elsewhere past the end of the file.
+        if not 0 < line_number <= self.line_counts[full_path]:
+            return None
+        return full_path, line_number
+
+
+def measure_jvm(target, arguments, reader, folder):
+    java = find_program("java", "cost-blame needs a JDK, version 17 or later, to measure it.")
+    jfr = jfr_next_to(java)
+    if target.endswith(".kt"):
+        arguments = ["-jar", build_kotlin_file(target, reader, folder), *arguments]
+    elif reader.checkout and not any(word.endswith(".java") for word in arguments):
+        fail("a built .jar is the same for every commit. Give a .kt or .java file instead")
+    recording = os.path.join(folder, "recording.jfr")
+    command = [java, *recording_flags(recording), *arguments]
+    exit_code, used = run_program(command)
+    reader.total = max(0.0, used - recording_cost(java, folder))
+    if not os.path.isfile(recording) or os.path.getsize(recording) == 0:
+        if exit_code != 0:
+            sys.exit(exit_code)
+        fail("Java did not write a recording. This needs JDK 17 or later.")
+    read_recording(jfr, recording, reader)
+    return exit_code
+
+
+def recording_flags(recording):
+    return [f"-XX:StartFlightRecording=filename={recording},{JFR_SAMPLING}", "-Xlog:jfr*=off"]
+
+
+def recording_cost(java, folder):
+    """CPU seconds that recording adds to a run, found by running a program that does nothing."""
+    with open(os.path.join(folder, "Nothing.java"), "w") as source:
+        source.write("public class Nothing { public static void main(String[] arguments) {} }\n")
+    javac = os.path.join(os.path.dirname(jfr_next_to(java)), "javac")
+    subprocess.run([javac, "-d", folder, os.path.join(folder, "Nothing.java")], check=True,
+                   stdout=sys.stderr)
+    recording = os.path.join(folder, "nothing.jfr")
+    costs = []
+    for _ in range(5):
+        _exit_code, recorded = run_program([java, *recording_flags(recording), "-cp", folder, "Nothing"])
+        _exit_code, plain = run_program([java, "-cp", folder, "Nothing"])
+        costs.append(recorded - plain)
+    return max(0.0, statistics.median(costs))
+
+
+def jfr_next_to(java):
+    settings = subprocess.run([java, "-XshowSettings:properties", "-version"],
+                              capture_output=True, encoding="utf-8", errors="replace")
+    home = re.search(r"^\s*java\.home = (.+)$", settings.stderr, re.MULTILINE)
+    jfr = os.path.join(home[1].strip(), "bin", "jfr") if home else ""
+    if not os.path.isfile(jfr):
+        fail("cost-blame needs a full JDK, which has the jfr program, not only a Java runtime.")
+    return jfr
+
+
+def build_kotlin_file(script, reader, folder):
+    compiler = find_program("kotlinc", "Install it from kotlinlang.org, or with: brew install kotlin")
+    if reader.checkout:
+        refuse_files_from(reader.checkout, [os.path.realpath(script)])
+    jar = os.path.join(folder, "program.jar")
+    command = [compiler, os.path.abspath(script), "-include-runtime", "-d", jar]
+    if subprocess.run(command, stdout=sys.stderr).returncode != 0:
+        fail("kotlinc could not build it")
+    return jar
+
+
+def read_recording(jfr, recording, reader):
+    wanted = ",".join(["jdk.ExecutionSample", *JFR_WAITS])
+    printed = subprocess.run([jfr, "print", "--json", "--events", wanted, recording],
+                             capture_output=True, encoding="utf-8", errors="replace")
+    if printed.returncode != 0:
+        fail(f"could not read Java's recording: {printed.stderr.strip()}")
+    events = json.loads(printed.stdout)["recording"]["events"]
+    sources = JvmSources(reader.paths.root)
+    times_by_thread = defaultdict(list)
+    samples = []
+    for event in events:
+        values = event["values"]
+        calls = []
+        for frame in (values.get("stackTrace") or {}).get("frames", []):
+            found = sources.frame(frame["method"]["type"]["name"], frame.get("lineNumber", 0))
+            if found:
+                calls.append(found)
+        if event["type"] != "jdk.ExecutionSample":
+            # Other threads wait whenever there is nothing for them to do.
+            if (values.get("eventThread") or {}).get("javaName") == "main":
+                reader.wait(calls, duration_seconds(values.get("duration", "")))
+            continue
+        thread = (values.get("sampledThread") or {}).get("javaThreadId")
+        times_by_thread[thread].append(seconds_of_day(values["startTime"]))
+        samples.append(calls)
+    # The time a sample stands for: how far apart they really came.
+    gaps = []
+    for times in times_by_thread.values():
+        times.sort()
+        gaps += [later - earlier for earlier, later in zip(times, times[1:])]
+    interval = 0.01
+    if gaps:
+        # The average, as samples get skipped on a busy computer. Long gaps are a thread at rest.
+        usual = statistics.median(gaps)
+        interval = statistics.mean([gap for gap in gaps if gap <= 5 * usual] or [usual])
+    if samples:
+        interval = min(interval, reader.total / len(samples))
+    for calls in samples:
+        reader.charge(calls, interval)
+
+
+def duration_seconds(duration):
+    """From a length of time such as PT1M2.5S."""
+    match = JFR_DURATION.match(duration)
+    if not match:
+        return 0.0
+    hours, minutes, seconds = (float(part or 0) for part in match.groups())
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def seconds_of_day(start_time):
+    """From a time such as 2026-01-31T15:38:19.000058709-07:00."""
+    clock = re.search(r"T(\d\d):(\d\d):(\d\d(?:\.\d+)?)", start_time)
+    return int(clock[1]) * 3600 + int(clock[2]) * 60 + float(clock[3])
+def split_off_startup(meter):
+    """Takes what a server spent before it listened out of what it cost to do its work.
+
+    Returns what was taken out, or None.
+    """
+    startup = getattr(meter, "startup", None)
+    if startup is None or not meter.is_server_run:
+        return None
+    seconds, cost_by_line = startup
+    for line, cost in cost_by_line.items():
+        remaining = meter.cost_by_line.get(line, 0.0) - cost
+        if remaining > 1e-9:
+            meter.cost_by_line[line] = remaining
+        else:
+            meter.cost_by_line.pop(line, None)
+    seconds = min(seconds, meter.total)
+    meter.total -= seconds
+    return seconds, cost_by_line
+
+
 def save_profile(meter, root, destination, history_path, kind, version, script_path, options,
                  machine):
+    startup = split_off_startup(meter)
     files = {}
     if script_path is not None:
         # Listed even if it was too quick to sample, so its cost shows as 0, not missing.
@@ -3200,6 +3737,8 @@ def save_profile(meter, root, destination, history_path, kind, version, script_p
               "another process, such as with auto-reload or workers, switch that off.",
               file=sys.stderr)
     result = summarize(meter, root, files)
+    if startup is not None:
+        result["startup"] = startup_report(root, *startup)
     if machine is not None:
         result["dollars_per_second"] = dollars_per_cpu_second(machine) * machine["runs"]
         result["price_note"] = price_note(machine)
@@ -3219,6 +3758,21 @@ def save_profile(meter, root, destination, history_path, kind, version, script_p
         return
     use_color = wants_color(sys.stderr)
     print("\n" + "\n".join(run_report(result, LINES_AFTER_RUN, use_color)), file=sys.stderr)
+
+
+def startup_report(root, total, cost_by_line):
+    """What starting a server took, and the lines that took most of it."""
+    lines = []
+    ordered = sorted(cost_by_line.items(), key=lambda item: -item[1])
+    for (path, number), cost in ordered:
+        full_path = os.path.join(root, path)
+        if len(lines) == LINES_AFTER_COMPARE or cost < 0.05 * total or not os.path.isfile(full_path):
+            break
+        with open(full_path, encoding="utf-8", errors="replace") as source:
+            code_lines = split_lines(source.read())
+        code = code_lines[number - 1].strip() if number <= len(code_lines) else ""
+        lines.append({"path": path, "line": number, "cost": cost, "code": code})
+    return {"total": total, "lines": lines}
 
 
 def save_run_page(folder, root, kind, version, total, files, script_path, options, waiting=None):
@@ -3295,6 +3849,12 @@ def run_report(result, limit, use_color=False):
         rows.append("  This was a short run, so small lines are uncertain. Give it more work.")
     if "price_note" in result:
         rows += ["", result["price_note"]]
+    if "startup" in result:
+        rows += ["", f"Start-up took {format_cost(result['startup']['total'], 'seconds')} of CPU time "
+                     "before the server listened. It is not counted above."]
+        for line in result["startup"]["lines"]:
+            rows.append(f"  {format_cost(line['cost'], 'seconds'):>8}  "
+                        f"{printable(line['path'])}:{line['line']}  {printable(line['code'])[:100]}")
     if "waiting" in result:
         rows += ["", f"Also spent {format_cost(result['waiting']['total'], 'seconds')} waiting, "
                      "which is not CPU time:"]
@@ -3419,6 +3979,108 @@ def format_dollars(cost):
     return f"${cost:.{digits}f}"
 
 
+# ---- Profiles from a running service ----
+#
+# `git cost-blame read cpu.pprof` shows a profile that another tool took, such as Go's own,
+# Pyroscope or Datadog, on the lines of this repo. Nothing is run.
+
+# Code under these is a library's, even where a file of the repo has the same name.
+LIBRARY_PATHS = ("/site-packages/", "/dist-packages/", "/node_modules/", "/pkg/mod/",
+                 "/usr/local/go/", "/usr/lib/", "/usr/local/lib/")
+
+
+class DeployedPaths:
+    """Finds the file of the repo that a path from another computer stands for."""
+
+    def __init__(self, root):
+        self.root = root
+        self.files_by_name = defaultdict(list)
+        for path in git("-C", root, "ls-files", "-z").split("\0"):
+            if path and not SKIPPED_FOLDERS & set(path.split("/")):
+                self.files_by_name[path.rsplit("/", 1)[-1]].append(path.split("/"))
+        self.known = {}
+
+    def lookup(self, filename):
+        if filename not in self.known:
+            self.known[filename] = self._resolve(filename.replace("\\", "/"))
+        return self.known[filename]
+
+    def _resolve(self, filename):
+        if any(part in "/" + filename for part in LIBRARY_PATHS):
+            return None
+        parts = filename.split("/")
+        best_length, best = 0, []
+        for candidate in self.files_by_name.get(parts[-1], []):
+            length = 0
+            while (length < min(len(parts), len(candidate))
+                   and parts[-1 - length] == candidate[-1 - length]):
+                length += 1
+            if length > best_length:
+                best_length, best = length, [candidate]
+            elif length == best_length:
+                best.append(candidate)
+        # Two files that fit equally well: better to place nothing than to guess.
+        if len(best) != 1:
+            return None
+        return "/".join(best[0])
+
+
+def read_profile(profile_file, root):
+    """Returns the result of one profile, and the heatmap page made from it."""
+    try:
+        with open(profile_file, "rb") as source:
+            data = source.read()
+    except OSError as error:
+        fail(f"could not read {profile_file}: {error.strerror}")
+    reader = ProfileReader(DeployedPaths(root))
+    try:
+        read_pprof(data, reader)
+    except (ValueError, IndexError, KeyError, TypeError, AttributeError, OSError, EOFError):
+        fail(f"{profile_file} is not a CPU profile in the pprof format")
+    files = {}
+    for (path, line_number), cost in reader.cost_by_line.items():
+        full_path = os.path.join(root, path)
+        if os.path.isfile(full_path):
+            files.setdefault(path, {"hash": file_hash(full_path), "lines": {}})
+            files[path]["lines"][str(line_number)] = cost
+    result = summarize(reader, root, files)
+    add_owners(root, result["lines"][:LINES_AFTER_RUN])
+    folder = os.path.join(os.path.dirname(profile_path("cpu")), "profile")
+    os.makedirs(folder, exist_ok=True)
+    no_price = argparse.Namespace(machine="none", dollars=False)
+    page = save_run_page(folder, root, "cpu", current_version(root), reader.total, files, None,
+                         no_price)
+    if page:
+        result["page"] = page
+    return result
+
+
+def profile_report(result, use_color=False):
+    total = format_cost(result["total"], "seconds")
+    rows = [f"cost-blame: {total} of CPU time in this profile",
+            *line_report(result, LINES_AFTER_RUN, use_color)]
+    if not result["lines"]:
+        rows.append("  None of it was on files of this repo. Run this inside the repo that the "
+                    "service was built from.")
+    rows += ["", "Line numbers are matched to your files as they are now, so check out the version "
+                 "that was running."]
+    if "page" in result:
+        rows += ["", f"Heatmap: {result['page']}"]
+    return rows
+
+
+def command_read(arguments):
+    parser = argparse.ArgumentParser(
+        prog="cost-blame read", usage="git cost-blame read [--json] cpu.pprof",
+        description="Shows a CPU profile in the pprof format on the lines of this repo.")
+    parser.add_argument("profile", help="a CPU profile in the pprof format")
+    add_json_option(parser)
+    options = parser.parse_args(arguments)
+    result = read_profile(options.profile, repo_root())
+    if options.json:
+        print(json.dumps(result_for_json(result), indent=2))
+        return
+    print("\n".join(profile_report(result, wants_color(sys.stdout))))
 def machine_groups(electricity):
     """Every machine with a price, as {provider: {family: [[name, CPUs, dollars an hour, watts]]}}.
 
@@ -4862,12 +5524,14 @@ If a result says that no machine was chosen, ask the user which machine their co
 set_machine. Never choose it for them.
 Costs are CPU time. Waiting for a network, a disk or a database is not in them. For Python it is
 listed separately, and it is often the bigger win.
+If the user has a CPU profile from production, read_profile shows it on their lines without running
+anything.
 Every tool really runs the program, so do not use one that sends, deletes or charges anything."""
 COMMAND_SCHEMA = {
     "type": "array", "items": {"type": "string"}, "minItems": 1,
     "description": 'The command, one word per item: ["python", "app.py"], ["python", "-m", "shop"], '
                    '["node", "app.js"], ["app.ts"], ["go", "run", "."], ["go", "test", "-bench=.", '
-                   '"-benchtime=1000x", "."] or ["cargo", "run"]. No shell syntax, npm or npx.'}
+                   '"-benchtime=1000x", "."] or ["cargo", "run"], ["swift", "run"], ["app.kt"], ["java", "-jar", "app.jar"]. No shell syntax, npm or npx.'}
 DIRECTORY_SCHEMA = {
     "type": "string",
     "description": "Full path of the folder to run it in, inside a git repo. "
@@ -4893,7 +5557,7 @@ MCP_TOOLS = [
     {"name": "measure", "title": "Find the most expensive lines",
      "description": "Runs a program as it is now, uncommitted edits included, and lists the lines "
                     "that use the most CPU time or memory, and who wrote them. Saves a heatmap page "
-                    "for the user. For Python, JavaScript, TypeScript, Go and Rust. A test command such "
+                    "for the user. For Python, JavaScript, TypeScript, Go, Rust, Swift, Kotlin and Java. A test command such "
                     "as pytest or npm test works, and so do uvicorn app:app, flask run and npm start. For Python it also lists lines that wait.",
      "inputSchema": {
          "type": "object", "required": ["command"], "additionalProperties": False,
@@ -4936,12 +5600,26 @@ MCP_TOOLS = [
                  "description": "Run today's copy of the script on every commit. Use it for a "
                                 "benchmark that old commits do not have."},
              "timeout_seconds": TIMEOUT_SCHEMA}}},
+    {"name": "read_profile", "title": "Show a profile from a running service",
+     "description": "Takes a CPU profile in the pprof format that another tool made of a running "
+                    "service, such as Go's own, Pyroscope or Datadog, and lists the most expensive "
+                    "lines of this repo in it. Nothing is run.",
+     "inputSchema": {
+         "type": "object", "required": ["profile"], "additionalProperties": False,
+         "properties": {
+             "profile": {"type": "string", "description": "Path of the profile file."},
+             "directory": DIRECTORY_SCHEMA}}},
 ]
 MEASURING_TOOLS = ("measure", "compare", "commits")
 # Said with each result, as the user cannot see what a tool returned.
 SHOW_THE_HEATMAP = ("Show the user the heatmap, even if they did not ask: as a private artifact if your app "
                     "has them, and always give them the file's full path. It contains their source code.")
 for mcp_tool in MCP_TOOLS:
+    if mcp_tool["name"] == "read_profile":
+        # It only reads a file, and saves a page of its own in the git folder.
+        mcp_tool["annotations"] = {"readOnlyHint": False, "destructiveHint": False,
+                                   "idempotentHint": True, "openWorldHint": False}
+        continue
     # The program can do anything, so clients should ask before running it.
     mcp_tool["annotations"] = {"readOnlyHint": False, "destructiveHint": True,
                                "idempotentHint": False, "openWorldHint": True}
@@ -5157,6 +5835,8 @@ class ToolCall:
         directory = self.arguments.get("directory") or self.usual_directory()
         if not os.path.isdir(directory):
             raise ToolProblem(f"There is no folder {directory}")
+        if self.name == "read_profile":
+            return self.read_profile(directory)
         if self.arguments["command"][0].startswith("-"):
             raise ToolProblem("The command must start with a program or a file")
         with tempfile.TemporaryDirectory(prefix="cost-blame-") as folder:
@@ -5204,6 +5884,13 @@ class ToolCall:
         if "page" in result:
             report += "\n" + SHOW_THE_HEATMAP
         return report
+
+    def read_profile(self, directory):
+        profile = os.path.abspath(os.path.join(directory, self.arguments["profile"]))
+        answer = self.cost_blame(["read", profile], directory)
+        if "Heatmap:" in answer:
+            answer += "\n" + SHOW_THE_HEATMAP
+        return answer
 
     def compare(self, directory):
         return self.cost_blame(
@@ -5764,6 +6451,8 @@ def main():
         command_machines(arguments[1:])
     elif arguments[0] in COMMITS_WORDS:
         command_commits(arguments[1:])
+    elif arguments[0] == "read":
+        command_read(arguments[1:])
     elif arguments[0] == "compare":
         command_compare(arguments[1:])
     elif arguments[0] == "setup":

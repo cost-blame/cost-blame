@@ -4,7 +4,9 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from tests.helpers import TOOL, RepoTest, load_tool
 from tests.test_commits import SLOW_SHOP, FAST_SHOP
@@ -62,6 +64,45 @@ class ScriptsAndAgentsTest(RepoTest):
         result, summary = self.check_pull_request(COST_BLAME_FAIL="true")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Cheaper to run", summary)
+
+    def test_the_pull_request_comment(self):
+        requests, comments = [], []
+
+        class GitHub(BaseHTTPRequestHandler):
+            def answer(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                sent = json.loads(self.rfile.read(length)) if length else None
+                requests.append(self.command)
+                if self.command == "POST":
+                    comments.append({"id": 1, "body": sent["body"], "user": {"type": "Bot"}})
+                if self.command == "PATCH":
+                    comments[0]["body"] = sent["body"]
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(comments).encode())
+
+            do_GET = do_POST = do_PATCH = answer
+
+            def log_message(self, *arguments):
+                pass
+
+        api = HTTPServer(("127.0.0.1", 0), GitHub)
+        self.addCleanup(api.server_close)
+        self.addCleanup(api.shutdown)
+        threading.Thread(target=api.serve_forever, daemon=True).start()
+        self.write("shop.py", FAST_SHOP)
+        self.write("shop.py", SLOW_SHOP)
+        event = os.path.join(self.folder.name, ".git", "event.json")
+        with open(event, "w") as output:
+            json.dump({"pull_request": {"number": 7}}, output)
+        settings = {"COST_BLAME_COMMENT": "true", "COST_BLAME_TOKEN": "test",
+                    "GITHUB_EVENT_PATH": event, "GITHUB_REPOSITORY": "ana/shop",
+                    "GITHUB_API_URL": f"http://127.0.0.1:{api.server_port}"}
+        self.check_pull_request(**settings)
+        self.assertEqual(requests, ["GET", "POST"])
+        self.assertIn("🟧", comments[0]["body"])
+        self.check_pull_request(**settings)
+        self.assertEqual(requests[2:], ["GET", "PATCH"])
 
     def test_setup_adds_it_to_the_agents_that_are_there(self):
         home = os.path.join(self.folder.name, "home")
@@ -175,7 +216,7 @@ class McpTest(RepoTest):
         self.send({"method": "notifications/initialized"})
         self.assertEqual(self.ask("ping")["result"], {})
         tools = self.ask("tools/list")["result"]["tools"]
-        self.assertEqual([tool["name"] for tool in tools], ["set_machine", "measure", "compare", "commits"])
+        self.assertEqual([tool["name"] for tool in tools], ["set_machine", "measure", "compare", "commits", "read_profile"])
 
     def test_newer_clients_name_the_version_every_time(self):
         found = self.ask("server/discover", {"_meta": self.MODERN})["result"]

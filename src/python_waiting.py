@@ -51,19 +51,21 @@ class WaitWatcher:
                 self.seconds_by_line[line] += elapsed - used
 
     def report(self, root):
-        """The lines that waited, longest first. None if there was too little waiting to matter."""
-        total = sum(self.seconds_by_line.values())
-        if total < WAITING_WORTH_REPORTING:
-            return None
-        lines = []
-        ordered = sorted(self.seconds_by_line.items(), key=lambda item: -item[1])
-        for (path, number), seconds in ordered[:LINES_AFTER_COMPARE]:
-            try:
-                with open(os.path.join(root, path), encoding="utf-8", errors="replace") as source:
-                    code = split_lines(source.read())[number - 1].strip()
-            except (OSError, IndexError):
-                continue
-            lines.append({"path": path, "line": number, "seconds": seconds, "code": code})
-        return {"total": total, "lines": lines}
+        return waiting_report(root, self.seconds_by_line)
 
 
+def waiting_report(root, seconds_by_line):
+    """The lines that waited, longest first. None if there was too little waiting to matter."""
+    total = sum(seconds_by_line.values())
+    if total < WAITING_WORTH_REPORTING:
+        return None
+    lines = []
+    ordered = sorted(seconds_by_line.items(), key=lambda item: -item[1])
+    for (path, number), seconds in ordered[:LINES_AFTER_COMPARE]:
+        try:
+            with open(os.path.join(root, path), encoding="utf-8", errors="replace") as source:
+                code = split_lines(source.read())[number - 1].strip()
+        except (OSError, IndexError):
+            continue
+        lines.append({"path": path, "line": number, "seconds": seconds, "code": code})
+    return {"total": total, "lines": lines}

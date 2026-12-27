@@ -5,10 +5,12 @@
   git cost-blame --commits 5 app.py      heatmap across the last 5 commits
   git cost-blame compare app.py          compare your edit with the last commit
   git cost-blame uvicorn app:app         a server: use it, then press Ctrl-C
+  git cost-blame read cpu.pprof          a CPU profile taken from a live service
   git cost-blame machine                 choose the machine for dollar estimates
   git cost-blame setup                   add it to your coding agents
 
-Runs your program for real. Also: app.ts, app.js, go run ., go test, cargo run.
+Runs your program for real. Also: app.ts, app.js, go run ., go test, cargo run, swift run, app.kt,
+java -jar app.jar.
 
 Options go before the program:
   --machine m7i.large              dollars on that machine, just this once
@@ -39,6 +41,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import statistics
 import subprocess
 import sys
@@ -53,10 +56,13 @@ import warnings
 import zipfile
 from collections import defaultdict
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 MCP_SERVER_INFO = {"name": "cost-blame", "version": VERSION}
 GITHUB_REPO = "cost-blame/cost-blame"
 SAMPLE_SECONDS = 0.005
+# How macOS is asked about a TCP socket, and what it answers for one that is listening.
+MAC_TCP_CONNECTION_INFO = 0x106
+TCP_LISTEN_STATE = 1
 LINE_TIMING_NANOSECONDS = 500_000
 MOST_LINES_TIMED = 2000
 LONG_LINE_NANOSECONDS = 100_000

@@ -197,7 +197,7 @@ GO_FLAGS_REFUSED = {"-C", "-exec", "-o", "-overlay", "-toolexec"}
 FEW_GO_SAMPLES = 20
 UNSUPPORTED_RUNNERS = {
     "npm", "npx", "yarn", "pnpm", "bun", "deno", "tsx", "ts-node", "uv", "uvx", "poetry", "make",
-    "java", "ruby", "docker"}
+    "gradle", "gradlew", "mvn", "mvnw", "ruby", "docker"}
 
 
 def language_of(target):
@@ -210,6 +210,10 @@ def language_of(target):
         return "go"
     if target == "cargo":
         return "rust"
+    if target == "swift" or target.endswith(".swift"):
+        return "swift"
+    if target == "java" or target.endswith(".kt"):
+        return "jvm"
     if os.path.isdir(target):
         if os.path.isfile(os.path.join(target, "Cargo.toml")):
             fail("for Rust, type what you would normally run, such as: git cost-blame cargo run")
@@ -227,7 +231,7 @@ NODE_FLAGS_WITH_VALUE = {
 def script_among(target, arguments):
     """The script file in a command such as `node --flag app.js`, or None if there is none."""
     language = language_of(target)
-    if language == "python" or target.endswith((*JAVASCRIPT_ENDINGS, ".go")):
+    if language == "python" or target.endswith((*JAVASCRIPT_ENDINGS, ".go", ".swift", ".kt")):
         return target
     if language == "node":
         endings = JAVASCRIPT_ENDINGS

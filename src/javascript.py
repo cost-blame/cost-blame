@@ -7,6 +7,22 @@
 NODE_HOOK = """\
 const fs = require("node:fs"), path = require("node:path");
 const { threadId } = require("node:worker_threads");
+const net = require("node:net"), vm = require("node:vm");
+const listen = net.Server.prototype.listen;
+let isListening = false;
+function noteStartupIsOver() {
+  if (isListening) return;
+  isListening = true;
+  // Compiling a function puts its name in V8's log, with the time.
+  vm.runInThisContext("(function costBlameListening() {})()");
+  const usage = process.cpuUsage();
+  const file = path.join(__dirname, `ready-${process.pid}.txt`);
+  try { fs.writeFileSync(file, String(usage.user + usage.system)); } catch {}
+}
+net.Server.prototype.listen = function (...options) {
+  this.once("listening", noteStartupIsOver);
+  return listen.apply(this, options);
+};
 process.on("exit", () => {
   if (!process.threadCpuUsage) return;
   const usage = process.threadCpuUsage();
@@ -122,12 +138,19 @@ def measure_node(target, arguments, reader, folder):
                 threads_known += 1
         if threads_known < len(logs):
             cpu_seconds = None  # a thread was stopped before it could say how much it used
+        ready_path = os.path.join(folder, f"ready-{process_id}.txt")
+        if os.path.isfile(ready_path):
+            with open(ready_path) as source:
+                reader.startup = [int(source.read()) / 1e6, defaultdict(float)]
         charge_v8_logs(logs, cpu_seconds, reader)
     billed = sum(reader.cost_by_line.values())
     if billed > reader.total:
         # Those threads also waited for the CPU. The system knows what the program used.
         for line in reader.cost_by_line:
             reader.cost_by_line[line] *= reader.total / billed
+        if reader.startup is not None:
+            for line in reader.startup[1]:
+                reader.startup[1][line] *= reader.total / billed
     return exit_code
 
 
@@ -161,14 +184,30 @@ def charge_v8_logs(logs, cpu_seconds, reader):
         if running_seconds > left_for_running:
             # Other programs had the CPU for part of the time.
             running_share = left_for_running / running_seconds
+    listening_at = [log.listening_at for log in logs if log.listening_at is not None]
     for tick in running:
         seconds = tick["elapsed"] / 1e6 * running_share
         if tick["state"] == V8_WRITING_LOG:
             reader.total = max(0.0, reader.total - seconds)
+            if reader.startup is not None and is_before_listening(tick, listening_at):
+                reader.startup[0] = max(0.0, reader.startup[0] - seconds)
         else:
-            reader.charge(tick["calls"], seconds)
+            charge_tick(reader, tick, seconds, listening_at)
     for tick in in_system:
-        reader.charge(tick["calls"], tick["elapsed"] / 1e6 * system_share)
+        charge_tick(reader, tick, tick["elapsed"] / 1e6 * system_share, listening_at)
+
+
+def is_before_listening(tick, listening_at):
+    return bool(listening_at) and tick["time"] < min(listening_at)
+
+
+def charge_tick(reader, tick, seconds, listening_at):
+    reader.charge(tick["calls"], seconds)
+    if reader.startup is not None and is_before_listening(tick, listening_at):
+        startup_only = ProfileReader(reader.paths)
+        startup_only.charge(tick["calls"], seconds)
+        for line, cost in startup_only.cost_by_line.items():
+            reader.startup[1][line] += cost
 
 
 def unescape_v8(text):
@@ -185,6 +224,7 @@ class V8Log:
 
     def __init__(self):
         self.ticks = []
+        self.listening_at = None  # microseconds, when a server began to listen
         self.files = set()
         self.scripts = {}
         self.script_of_function = {}
@@ -209,6 +249,8 @@ class V8Log:
             self._read_tick(fields)
         elif event == "code-creation":
             function = fields[7] if len(fields) > 8 else None
+            if "costBlameListening" in fields[6] and self.listening_at is None:
+                self.listening_at = int(fields[3])
             is_bytecode = fields[-1] == "~"
             self._add_code(int(fields[4], 16), int(fields[5]), function, is_bytecode)
         elif event == "code-source-info":

@@ -24,7 +24,10 @@ PARTS = [
     "javascript.py",        # JavaScript and TypeScript
     "go.py",
     "rust.py",
+    "swift.py",
+    "jvm.py",               # Kotlin and Java
     "report.py",            # saving and printing a result
+    "profiles.py",          # read: profiles from other tools
     "machines.py",          # dollars
     "heatmap.py",           # the data behind the heatmap
     "terminal.py",          # the heatmap in the terminal

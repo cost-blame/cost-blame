@@ -1,4 +1,5 @@
 """Programs that keep running, and programs with several threads."""
+import json
 import os
 import signal
 import socket
@@ -29,6 +30,15 @@ socket.getfqdn = lambda name="": name
 kind = ThreadingHTTPServer if "threads" in sys.argv else HTTPServer
 kind(("127.0.0.1", PORT), Handler).serve_forever()
 """
+
+
+def bytes_of_number(number):
+    """A number as the pprof format writes it."""
+    encoded = bytearray()
+    while number > 127:
+        encoded.append(number & 127 | 128)
+        number >>= 7
+    return bytes(encoded + bytearray([number]))
 
 
 def free_port():
@@ -77,6 +87,37 @@ class ServersTest(RepoTest):
             self.assertEqual(server.returncode, exit_code, report)
             self.assertIn("server.py:9", report)
             self.assertNotIn("Traceback", report)
+
+    def test_start_up_is_not_counted_as_the_cost_of_the_work(self):
+        slow_start = "setup = sum(n * n for n in range(3_000_000))\n"
+        with open(os.path.join(self.folder.name, "server.py")) as source:
+            code = source.read()
+        self.write("server.py", code.replace("kind = ThreadingHTTPServer", slow_start + "kind = ThreadingHTTPServer"))
+        result = json.loads(self.burn("--json", "--while", self.load, "server.py").stdout)
+        startup_lines = [line["code"] for line in result["startup"]["lines"]]
+        self.assertIn(slow_start.strip(), startup_lines)
+        self.assertNotIn(slow_start.strip(), [line["code"] for line in result["lines"]])
+        self.assertGreater(result["total"], result["startup"]["total"])
+
+    def test_a_profile_from_a_service_is_shown_on_the_lines(self):
+        def field(number, value):
+            if isinstance(value, int):
+                return bytes_of_number(number << 3) + bytes_of_number(value)
+            return bytes_of_number(number << 3 | 2) + bytes_of_number(len(value)) + value
+
+        strings = ["", "cpu", "nanoseconds", "/app/server.py"]
+        profile = field(1, field(1, 1) + field(2, 2))
+        profile += field(5, field(1, 1) + field(4, 3))
+        profile += field(4, field(1, 1) + field(4, field(1, 1) + field(2, 9)))
+        profile += field(2, field(1, 1) + field(2, 250_000_000))
+        profile += b"".join(field(6, text.encode()) for text in strings)
+        path = os.path.join(self.folder.name, ".git", "cpu.pprof")
+        with open(path, "wb") as output:
+            output.write(profile)
+        result = json.loads(self.burn("read", "--json", path).stdout)
+        self.assertEqual([(line["path"], line["line"]) for line in result["lines"]],
+                         [("server.py", 9)])
+        self.assertAlmostEqual(result["total"], 0.25)
 
     def load_once_it_listens(self):
         for _attempt in range(200):

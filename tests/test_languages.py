@@ -1,4 +1,4 @@
-"""JavaScript, TypeScript, Go and Rust."""
+"""JavaScript, TypeScript, Go, Rust, Swift, Kotlin and Java."""
 import json
 import os
 import shutil
@@ -53,6 +53,52 @@ class OtherLanguagesTest(RepoTest):
         self.write("package.json", "{}")
         self.write(".gitignore", "node_modules/\n")
         self.write("shop.js", self.SHOP_JS)
+
+    def waiting_line(self, *command):
+        result = json.loads(self.burn("--json", *command).stdout)
+        line = result["waiting"]["lines"][0]
+        self.assertGreater(line["seconds"], 0.3)
+        return line["path"], line["line"]
+
+    @needs("go")
+    def test_go_says_where_it_waits(self):
+        self.write("go.mod", "module shop\n\ngo 1.21\n")
+        self.write("main.go", 'package main\n\nimport "time"\n\nfunc main() {\n'
+                              '\ttime.Sleep(600 * time.Millisecond)\n}\n')
+        self.assertEqual(self.waiting_line("go", "run", "."), ("main.go", 6))
+
+    @needs("swiftc")
+    def test_swift(self):
+        self.write("shop.swift", "import Foundation\n\nfunc slow() -> Int {\n    var total = 0\n"
+                                 "    for n in 0..<200_000_000 {\n"
+                                 "        total = (total &* 31 &+ n) % 1_000_003\n    }\n"
+                                 "    return total\n}\n\nprint(slow())\n")
+        finished = self.burn("shop.swift")
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        self.assertGreater(self.share("shop.swift", 5) + self.share("shop.swift", 6), 0.9)
+        self.assertNotIn("shop.dSYM", os.listdir(self.folder.name))
+
+    @needs("kotlinc")
+    def test_kotlin(self):
+        self.write("shop/Orders.kt", "package shop\n\nfun main() {\n    var total = 0\n"
+                                     "    for (n in 0 until 800_000_000) {\n"
+                                     "        total = (total * 31 + n) % 1_000_003\n    }\n"
+                                     "    Thread.sleep(600)\n    println(total)\n}\n")
+        self.assertEqual(self.waiting_line("shop/Orders.kt"), ("shop/Orders.kt", 8))
+        lines = self.lines_of("shop/Orders.kt")
+        self.assertGreater(lines.get("5", 0) + lines.get("6", 0), 0.5)
+
+    @unittest.skipUnless(shutil.which("java") and shutil.which("javac"), "there is no JDK")
+    def test_java(self):
+        self.write("Main.java", "class Main {\n    public static void main(String[] args) "
+                                "throws Exception {\n        long total = 0;\n"
+                                "        for (long n = 0; n < 500_000_000L; n++) {\n"
+                                "            total = (total * 31 + n) % 1_000_003;\n        }\n"
+                                "        Thread.sleep(600);\n        System.out.println(total);\n"
+                                "    }\n}\n")
+        self.assertEqual(self.waiting_line("java", "Main.java"), ("Main.java", 7))
+        lines = self.lines_of("Main.java")
+        self.assertGreater(lines.get("4", 0) + lines.get("5", 0), 0.5)
 
     @needs("node")
     def test_node_bills_a_library_to_the_line_that_called_it(self):
@@ -116,11 +162,11 @@ class OtherLanguagesTest(RepoTest):
         def tick(activity, milliseconds, line):
             return {"activity": activity, "elapsed": milliseconds * 1000, "state": 0, "calls": [line]}
         # On a busy computer two samples arrived 100 ms late, because the program waited for a CPU.
-        log = mock.Mock(files=set(), ticks=(
+        log = mock.Mock(files=set(), listening_at=None, ticks=(
             [tick("running", 1, "loop")] * 98 + [tick("running", 100, "loop")] * 2 +
             [tick("in system", 300, "read")]))
         charged = defaultdict(float)
-        reader = mock.Mock(total=0.4, source_files=set())
+        reader = mock.Mock(total=0.4, source_files=set(), startup=None)
         reader.charge = lambda calls, seconds: charged.__setitem__(calls[0], charged[calls[0]] + seconds)
         load_tool().charge_v8_logs([log], 0.4, reader)
         self.assertAlmostEqual(charged["read"], 0.296, places=3)

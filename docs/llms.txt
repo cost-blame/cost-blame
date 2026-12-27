@@ -1,9 +1,10 @@
 # cost-blame
 
-> git blame, but for what each line costs to run. A command-line tool, MCP server and plugin that measures CPU time, memory and dollars per line, shows where a Python program waits, finds the commit that made a program slow, and proves whether an edit helped. Python, TypeScript, JavaScript, Go and Rust. macOS and Linux. MIT license.
+> git blame, but for what each line costs to run. A command-line tool, MCP server and plugin that measures CPU time, memory and dollars per line, shows where a program waits, reads pprof profiles from production, finds the commit that made a program slow, and proves whether an edit helped. Python, TypeScript, JavaScript, Go, Rust, Swift, Kotlin and Java. macOS and Linux. MIT license.
 
 ## Docs
 
 - [Install and use it as an agent](https://cost-blame.github.io/cost-blame/for-agents.md): start here
 - [README](https://raw.githubusercontent.com/cost-blame/cost-blame/main/README.md): what it does, plugins, and the check for pull requests
 - [Guide](https://raw.githubusercontent.com/cost-blame/cost-blame/main/docs/guide.md): every option, JSON output, accuracy, safety and limits
+- [Servers](https://cost-blame.github.io/cost-blame/servers.html): find the slow line in a running server with Ctrl-C or --while

@@ -1,7 +1,7 @@
 # cost-blame, for coding agents
 
 cost-blame measures what each line of a program costs to run, and checks whether an edit really made it
-cheaper. It works with Python, TypeScript, JavaScript, Go and Rust, on macOS and Linux.
+cheaper. It works with Python, TypeScript, JavaScript, Go, Rust, Swift, Kotlin and Java, on macOS and Linux.
 
 ## Install it
 
@@ -37,13 +37,19 @@ Do not guess it for them.
    is faster if the answer is `CHEAPER`. If it says that the output changed, find out why.
 4. Run the project's tests.
 
+A CPU profile from production (pprof)? `git-cost-blame read cpu.pprof` shows it on the lines, running nothing.
+
 A server? `git-cost-blame --while "curl -s localhost:8000/report" uvicorn app:app` starts it, runs the command
 in quotes and stops it. Use that in step 2 and 3, with enough requests for a second of work.
 
 Which commit made it slow? `git-cost-blame --commits 5 --yes python app.py`
 
 Add `--json` to any of them for JSON. The program can also be `app.ts`, `node app.js`, `go run .`,
-`go test -bench=. -benchtime=1000x .`, `cargo run`, `pytest` or `npm test`. It counts CPU time. For Python,
-lines that waited for a network or a database are listed apart (`waiting` in JSON). Tell the user about them.
+`go test -bench=. -benchtime=1000x .`, `cargo run`, `swift run`, `app.kt`, `java -jar app.jar`, `pytest` or
+`npm test`. It counts CPU time. Lines that waited for a network or a database are listed apart (`waiting` in
+JSON, not yet for JavaScript). Tell the user about them.
+
+It measures what the command runs, across the whole project. To look at one part, pick a command that runs
+that part, such as one test file or one benchmark.
 
 Everything else: https://github.com/cost-blame/cost-blame/blob/main/docs/guide.md

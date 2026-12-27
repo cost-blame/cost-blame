@@ -38,7 +38,8 @@ static void add_text(const char *format, unsigned long long value) {
   text_length += snprintf(text + text_length, sizeof text - text_length, format, value);
 }
 
-static void write_sample(uint64_t nanoseconds, const uintptr_t *frames, int count) {
+static void write_sample(const char *kind, uint64_t nanoseconds, const uintptr_t *frames, int count) {
+  add_text(kind, 0);
   add_text("%llu", nanoseconds);
   for (int i = 0; i < count; i++) add_text(" %llx", frames[i]);
   add_text("\n", 0);
@@ -114,6 +115,28 @@ static uint64_t cpu_time_of(thread_act_t thread) {
          (info.user_time.microseconds + (uint64_t)info.system_time.microseconds) * 1000ULL;
 }
 
+static uint64_t clock_nanoseconds(clockid_t clock) {
+  struct timespec now;
+  clock_gettime(clock, &now);
+  return now.tv_sec * 1000000000ULL + now.tv_nsec;
+}
+
+/* Where the main thread waits, while the program hardly uses the CPU. */
+static void look_for_waiting(thread_act_t main_thread, uintptr_t *frames) {
+  static uint64_t clock, used;
+  uint64_t now = clock_nanoseconds(CLOCK_MONOTONIC);
+  if (clock && now - clock < 10000000) return;
+  uint64_t cpu = clock_nanoseconds(CLOCK_PROCESS_CPUTIME_ID);
+  uint64_t elapsed = now - clock, busy = cpu - used;
+  int is_waiting = clock && busy * 5 < elapsed;
+  clock = now;
+  used = cpu;
+  if (!is_waiting || thread_suspend(main_thread)) return;
+  int count = stack_of(main_thread, frames);
+  thread_resume(main_thread);
+  if (count) write_sample("w ", elapsed - busy, frames, count);
+}
+
 static void *sample_threads(void *unused) {
   static struct { thread_act_t thread; uint64_t used; int seen; } known[MOST_THREADS];
   static uintptr_t frames[MOST_FRAMES + 2];
@@ -125,6 +148,7 @@ static void *sample_threads(void *unused) {
     mach_msg_type_number_t thread_count;
     if (task_threads(mach_task_self(), &threads, &thread_count)) continue;
     round++;
+    if (thread_count && threads[0] != self) look_for_waiting(threads[0], frames);
     for (mach_msg_type_number_t i = 0; i < thread_count; i++) {
       thread_act_t thread = threads[i];
       int slot = 0;
@@ -147,7 +171,7 @@ static void *sample_threads(void *unused) {
       int count = stack_of(thread, frames);
       thread_resume(thread);
       if (count == 0) continue;
-      write_sample(used - known[slot].used, frames, count);
+      write_sample("", used - known[slot].used, frames, count);
       known[slot].used = used;
     }
     mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)threads,
@@ -283,7 +307,7 @@ static void *sample_threads(void *unused) {
       while ((waited = sem_timedwait(&recorded, &deadline)) && errno == EINTR) {}
       wanted = 0;
       if (waited) continue;
-      write_sample(used - known[slot].used, frames, frame_count);
+      write_sample("", used - known[slot].used, frames, frame_count);
       known[slot].used = used + handler_time;
       tool_time += handler_time;
     }
@@ -345,6 +369,13 @@ def measure_rust(_target, arguments, reader, folder):
     split = arguments.index("--") if "--" in arguments else len(arguments)
     flags, program_arguments = arguments[1:split], arguments[split + 1:]
 
+    library = build_sampler(compiler, folder)
+    executable, cargo_variables = build_rust([cargo, *toolchain], flags, reader)
+    return run_sampled(library, executable, program_arguments, cargo_variables, reader, folder)
+
+
+def build_sampler(compiler, folder):
+    """Compiles the sampler, which works for any compiled program with line numbers."""
     library = os.path.join(folder, "sampler.so")
     sampler_code = os.path.join(folder, "sampler.c")
     with open(sampler_code, "w") as output:
@@ -355,12 +386,13 @@ def measure_rust(_target, arguments, reader, folder):
         capture_output=True, encoding="utf-8", errors="replace")
     if compiled.returncode != 0:
         fail(f"could not build the sampler: {compiled.stderr.strip()}")
+    return library
 
-    executable, cargo_variables = build_rust([cargo, *toolchain], flags, reader)
+
+def run_sampled(library, executable, program_arguments, variables, reader, folder):
     profile = os.path.join(folder, "samples.txt")
     preload = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
-    environment = {**os.environ, **cargo_variables, preload: library,
-                   "COST_BLAME_PROFILE": profile}
+    environment = {**os.environ, **variables, preload: library, "COST_BLAME_PROFILE": profile}
     exit_code, reader.total = run_program([executable, *program_arguments], environment)
     read_rust_samples(profile, executable, exit_code, reader)
     return exit_code
@@ -457,17 +489,21 @@ def read_rust_samples(profile, executable, exit_code, reader):
     if is_finished:
         sampler_seconds = int(lines.pop().split()[1]) / 1e9
         reader.total = max(0.0, reader.total - sampler_seconds)
+    waits = []
     for line in lines[1:]:
         fields = line.split(" ")
-        if len(fields) > 1:
+        if fields[0] == "w" and len(fields) > 2:
+            waits.append((int(fields[1]), [int(field, 16) for field in fields[2:]]))
+        elif len(fields) > 1:
             samples.append((int(fields[0]), [int(field, 16) for field in fields[1:]]))
     if not is_finished and samples:
         samples.pop()  # cut off when the program was stopped
-    addresses = sorted({address for _cost, frames in samples for address in frames})
+    addresses = sorted({address for _cost, frames in samples + waits for address in frames})
     calls_at = rust_lines(executable, load_address, addresses, os.path.dirname(profile))
-    for nanoseconds, frames in samples:
-        calls = [call for address in frames for call in calls_at.get(address, [])]
-        reader.charge(calls, nanoseconds / 1e9)
+    for found, record in ((samples, reader.charge), (waits, reader.wait)):
+        for nanoseconds, frames in found:
+            calls = [call for address in frames for call in calls_at.get(address, [])]
+            record(calls, nanoseconds / 1e9)
     for calls in calls_at.values():
         reader.source_files.update(filename for filename, _line in calls)
 

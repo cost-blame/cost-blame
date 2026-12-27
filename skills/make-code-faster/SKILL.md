@@ -39,7 +39,8 @@ user to install it from https://github.com/cost-blame/cost-blame.
 5. Run the project's tests.
 6. Tell the user which line it was, what you changed, the numbers from `compare`, and where the heatmap is.
 
-Costs are CPU time. For Python, a result also lists the lines that waited for a network, a disk or a
-database. Tell the user about them: that is often the bigger win. Never add the two together. For other
-languages, if the total is much shorter than the program takes, it is waiting, and these tools cannot
-show where.
+Costs are CPU time. A result also lists the lines that waited for a network, a disk or a database. Tell
+the user about them: that is often the bigger win. Never add the two together. For JavaScript they are not
+listed: if the total is much shorter than the program takes, it is waiting.
+
+If the user has a CPU profile from production in the pprof format, call `read_profile` with it.

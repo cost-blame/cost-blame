@@ -11,6 +11,17 @@ class ProfileReader:
         self.source_files = set()  # every file whose code ran, wherever it is
         self.checkout = None  # during --commits: the user's own files, which must not be run
         self.scratch = None  # during --commits: a folder shared by all its runs
+        self.startup = None  # what was spent before the program listened for connections
+        self.is_server_run = False
+        self.waiting_by_line = defaultdict(float)
+
+    def wait(self, calls, seconds):
+        """Notes time the program waited, on the innermost line of the repo."""
+        for filename, line_number in calls:
+            path = self.paths.lookup(filename)
+            if path is not None and line_number:
+                self.waiting_by_line[(path, line_number)] += seconds
+                return
 
     def charge(self, calls, seconds):
         """Bills the innermost line of the repo. calls: [(filename, line)], innermost first."""
@@ -37,7 +48,8 @@ def run_other_language(language, options, paths, destination, history_path, mach
             fail(f"no such script: {script}")
         script_path = paths.lookup(os.path.realpath(script))
     reader = ProfileReader(paths)
-    measure = {"node": measure_node, "go": measure_go, "rust": measure_rust}[language]
+    measure = {"node": measure_node, "go": measure_go, "rust": measure_rust,
+               "swift": measure_swift, "jvm": measure_jvm}[language]
     reader.checkout = options.copy_of
     reader.scratch = options.scratch
     folder = os.path.realpath(tempfile.mkdtemp(prefix="cost-blame-run-", dir=options.scratch))
@@ -45,6 +57,7 @@ def run_other_language(language, options, paths, destination, history_path, mach
         exit_code = measure(options.target, options.target_arguments, reader, folder)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
+    reader.is_server_run = options.stopped_is_done or exit_code in (130, 143)
     if options.stopped_is_done and exit_code in (130, 143):
         exit_code = 0  # --while stopped it
     if options.copy_of:
@@ -57,6 +70,9 @@ def run_other_language(language, options, paths, destination, history_path, mach
             if path != script_path}
         script_path = None
     reader.total = max(reader.total, sum(reader.cost_by_line.values()))
+    # A server that waits for its next request is not slow, so its waiting is left out.
+    if not reader.is_server_run:
+        reader.waiting = waiting_report(paths.root, reader.waiting_by_line)
     reader.is_rough = language == "go" and reader.total < SHORT_GO_RUN
     save_profile(reader, paths.root, destination, history_path, "cpu", version, script_path,
                  options, machine)

@@ -5,10 +5,15 @@ import os
 import shlex
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 
 COST_BLAME = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "git-cost-blame")
 HEADINGS = {"cheaper": "🟢 Cheaper to run", "more expensive": "🔴 More expensive to run",
             "no clear difference": "⚪ No clear difference in cost"}
+# Finds the comment again on the next push, so that there is only ever one.
+COMMENT_MARKER = "<!-- cost-blame -->"
+MOST_ROWS = 8
 
 
 def main():
@@ -34,8 +39,11 @@ def main():
         stop("could not compare. The reason is above.")
     result = json.loads(measured.stdout)
 
+    description = describe(result, shlex.join(command), int(monthly or 0))
     with open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a", encoding="utf-8") as summary:
-        summary.write(describe(result, shlex.join(command), int(monthly or 0)))
+        summary.write(description)
+    if os.environ.get("COST_BLAME_COMMENT", "").lower() == "true":
+        comment(description, result["verdict"])
     if result["verdict"] == "more expensive":
         is_error = os.environ.get("COST_BLAME_FAIL", "").lower() == "true"
         annotate("error" if is_error else "warning", result)
@@ -72,15 +80,74 @@ def describe(result, command, monthly=0):
         rows += ["Within noise.", ""]
     if result["same_output"] is False:
         rows += ["⚠️ It prints something else than before.", ""]
-    rows += ["<table><tr><th>Now</th><th>Share</th><th>Line</th><th>Code</th></tr>"]
-    for line in now["lines"][:5]:
-        if line["share"] < 0.005:
-            break
-        place = html.escape(f"{line['path']}:{line['line']}")
-        rows.append(f"<tr><td>{milliseconds(line['cost'])}</td><td>{line['share']:.0%}</td>"
-                    f"<td><code>{place}</code></td><td><code>{html.escape(line['code'][:100])}</code></td></tr>")
+    rows += ["<table><tr><th>Before</th><th>Now</th><th>Line</th><th>Code</th></tr>"]
+    rows += heatmap_rows(before, now)
     rows += ["</table>", "", "Measured by [cost-blame](https://github.com/cost-blame/cost-blame).", ""]
     return "\n".join(rows)
+
+
+def heatmap_rows(before, now):
+    """The lines that cost the most before or now, each with its heat in both."""
+    costs = {}
+    for column, measured in enumerate((before, now)):
+        for line in measured["lines"]:
+            # A line is matched by its text, as edits above it move its number.
+            entry = costs.setdefault((line["path"], line["code"]), [0.0, 0.0, line["line"]])
+            entry[column] += line["cost"]
+            entry[2] = line["line"]
+    highest = max((max(entry[:2]) for entry in costs.values()), default=0)
+    smallest = 0.005 * max(before["total"], now["total"])
+    ordered = sorted(costs.items(), key=lambda item: -max(item[1][:2]))
+    rows = []
+    for (path, code), (old_cost, new_cost, number) in ordered[:MOST_ROWS]:
+        if max(old_cost, new_cost) < smallest:
+            break
+        rows.append(f"<tr><td>{heat(old_cost, highest)}</td><td>{heat(new_cost, highest)}</td>"
+                    f"<td><code>{html.escape(f'{path}:{number}')}</code></td>"
+                    f"<td><code>{html.escape(code[:80])}</code></td></tr>")
+    return rows
+
+
+def heat(cost, highest):
+    """A square in the colors of the heatmap, from blue for little to orange for much."""
+    if not cost:
+        return "–"
+    share = cost / highest
+    square = "🟧" if share >= 0.5 else "🟫" if share >= 0.15 else "🟦"
+    return f"{square}&nbsp;{milliseconds(cost)}"
+
+
+def github(method, address, body=None):
+    request = urllib.request.Request(
+        address, method=method, data=json.dumps(body).encode() if body else None,
+        headers={"Authorization": f"Bearer {os.environ['COST_BLAME_TOKEN']}",
+                 "Accept": "application/vnd.github+json", "User-Agent": "cost-blame"})
+    with urllib.request.urlopen(request, timeout=30) as answer:
+        return json.load(answer)
+
+
+def comment(description, verdict):
+    """Writes the result on the pull request, or updates what was written there before."""
+    try:
+        with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as source:
+            number = json.load(source)["pull_request"]["number"]
+    except (KeyError, OSError, ValueError):
+        return  # not run for a pull request
+    repository = f"{os.environ.get('GITHUB_API_URL', 'https://api.github.com')}/repos/" \
+                 f"{os.environ['GITHUB_REPOSITORY']}"
+    body = {"body": f"{COMMENT_MARKER}\n{description}"}
+    try:
+        earlier = github("GET", f"{repository}/issues/{number}/comments?per_page=100")
+        ours = [entry for entry in earlier if entry["body"].startswith(COMMENT_MARKER)
+                and entry["user"]["type"] == "Bot"]
+        if ours:
+            github("PATCH", f"{repository}/issues/comments/{ours[0]['id']}", body)
+        elif verdict != "no clear difference":
+            # Nothing changed is not worth a notification.
+            github("POST", f"{repository}/issues/{number}/comments", body)
+    except (urllib.error.URLError, OSError, ValueError, KeyError) as error:
+        print(f"::notice title=cost-blame::{escape(f'Could not comment on the pull request ({error}). '
+              'Give the job permissions: pull-requests: write. The result is in the job summary.')}")
 
 
 def annotate(level, result):

@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Servers · cost-blame</title>
+<meta name="description" content="Find the slow line in a running server: Flask, FastAPI, Django, Express, Go and Rust.">
+<link rel="canonical" href="https://cost-blame.github.io/cost-blame/servers.html">
+<meta property="og:title" content="Servers · cost-blame">
+<meta property="og:image" content="https://cost-blame.github.io/cost-blame/social.png">
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="site.css">
+<nav><a class="name" href="./"><img src="icon.svg" alt="" width="28" height="28">cost-blame</a><a href="features.html">Features</a><a href="servers.html" aria-current="page">Servers</a><a class="hide" href="./#install">Install</a><a class="hide" href="https://github.com/cost-blame/cost-blame/blob/main/docs/guide.md">Guide</a><a href="https://github.com/cost-blame/cost-blame" aria-label="cost-blame on GitHub"><svg viewBox="0 0 16 16" aria-hidden="true" width="18" height="18"><path fill="currentColor" d="M8 .2a8 8 0 0 0-2.5 15.6c.4.1.5-.2.5-.4v-1.5c-2.2.5-2.7-1-2.7-1-.4-.9-.9-1.2-.9-1.2-.7-.5.1-.5.1-.5.8.1 1.2.8 1.2.8.7 1.2 1.9.9 2.3.7.1-.5.3-.9.5-1.1-1.8-.2-3.6-.9-3.6-4a3.1 3.1 0 0 1 .8-2.2c-.1-.2-.4-1 .1-2.100 0 0 .7-.2 2.2.8a7.5 7.5 0 0 1 4 0c1.5-1 2.2-.8 2.2-.8.4 1.1.2 1.9.1 2.100.5.6.8 1.3.8 2.2 0 3.1-1.9 3.7-3.6 3.9.3.200.5.700.5 1.5v2.2c0 .2.1.5.5.4A8 8 0 0 0 8 .2z"/></svg><span class="hide">GitHub</span></a></nav>
+<main>
+<section class="head"><h1>Find the slow line in your server</h1><p class="lead">Start it the way you always do.</p></section>
+<section>
+ <ol class="flow">
+  <li><svg viewBox="0 0 48 48" aria-hidden="true"><rect x="8" y="9" width="32" height="12" rx="3"/><rect x="8" y="27" width="32" height="12" rx="3"/><path d="M14 15h.1M14 33h.1"/></svg><b>Start your server</b><small>uvicorn app:app</small></li>
+  <li><svg viewBox="0 0 48 48" aria-hidden="true"><path d="M6 16h28m-8-8 8 8-8 8M42 34H14m8-8-8 8 8 8"/></svg><b>Send requests</b><small>python load.py</small></li>
+  <li><svg viewBox="0 0 48 48" aria-hidden="true"><circle cx="24" cy="24" r="17"/><rect x="18" y="18" width="12" height="12" rx="2"/></svg><b>Stop it</b><small>Ctrl-C</small></li>
+  <li><svg viewBox="0 0 48 48" aria-hidden="true"><rect x="6" y="9" width="36" height="7" rx="2" fill="#ff8a00" stroke="none"/><rect x="6" y="21" width="36" height="7" rx="2" fill="#a99483" stroke="none"/><rect x="6" y="33" width="36" height="7" rx="2" fill="#1f4f9b" stroke="none"/></svg><b>See the slow line</b><small>pricing.py:6</small></li>
+ </ol>
+</section>
+<section style="padding-top:0">
+ <div class="two">
+  <div class="way"><h3>Use it, then press Ctrl-C</h3><div class="copy"><code>git cost-blame uvicorn app:app</code></div></div>
+  <div class="way"><h3>Or send the same requests each time</h3><div class="copy"><code>git cost-blame --while "python load.py" uvicorn app:app</code></div></div>
+ </div>
+</section>
+<section class="stacked" style="padding-top:0">
+ <h2>Then prove the fix</h2>
+ <div class="copy" style="max-width:820px"><code>git cost-blame compare --while "python load.py" uvicorn app:app</code></div>
+ <div class="two">
+  <div class="way"><h3>Before</h3><span class="big">$10.53</span><div class="lines"><div><span style="--c:#f0282d;--t:#fff">$10.10</span><code>total += n % 7</code></div></div></div>
+  <div class="way"><h3>After</h3><span class="big">$0.62</span><span class="badge good">94% less CPU time, in every run</span></div>
+ </div>
+ <small>Measured on a small FastAPI app. A million runs of its 30 requests on AWS m7i.large, CPU time only, an estimate.</small>
+</section>
+<section class="stacked" style="padding-top:0">
+ <h2>Start-up is counted apart</h2>
+ <div class="two">
+  <div class="way"><h3>Your requests</h3><span class="big">754 ms</span><div class="lines"><div><span style="--c:#ff8a00;--t:#000">90%</span><code>total += n % 7</code></div><div><span style="--c:#1f4f9b">4%</span><code>hashlib.sha256(body.encode())</code></div></div></div>
+  <div class="way"><h3>Start-up</h3><span class="big">317 ms</span><div class="lines"><div><span style="--c:#1f4f9b">232 ms</span><code>from fastapi import FastAPI</code></div></div></div>
+ </div>
+</section>
+<section class="stacked" style="padding-top:0">
+ <h2>Already in production?</h2>
+ <div class="copy" style="max-width:820px"><code>git cost-blame read cpu.pprof</code></div>
+ <small>Shows a CPU profile in the pprof format on your lines. Nothing is run.</small>
+</section>
+<section class="stacked" style="padding-top:0">
+ <h2>Works with</h2>
+ <ul class="tags"><li>Flask</li><li>FastAPI</li><li>Uvicorn</li><li>Django</li><li>Express</li><li>npm start</li><li>npm run dev</li><li>Node</li><li>Go</li><li>Rust</li></ul>
+ <h2>Not yet</h2>
+ <ul class="tags"><li class="no">Gunicorn workers</li><li class="no">Apps in Docker</li><li class="no">Windows</li></ul>
+</section>
+<section class="end">
+ <div class="actions"><a class="pill main" href="./#install">Install</a><a class="pill" href="https://github.com/cost-blame/cost-blame">Star on GitHub</a></div>
+</section>
+</main>
+<footer><span>Made by <a href="https://hemenduroy.github.io/">Hemendu Roy</a></span><a href="https://github.com/cost-blame/cost-blame">Source code</a><a href="https://github.com/cost-blame/cost-blame/issues">Report a problem</a><a href="llms.txt">llms.txt</a><a href="https://github.com/cost-blame/cost-blame/blob/main/LICENSE">MIT license</a></footer>
+<script>
+if(!matchMedia("(prefers-reduced-motion: reduce)").matches)document.documentElement.classList.add("moves");
+const reveal=new IntersectionObserver((entries)=>{
+  for(const entry of entries)if(entry.isIntersecting){entry.target.classList.add("seen");reveal.unobserve(entry.target);}
+});
+document.querySelectorAll("section").forEach((section)=>reveal.observe(section));
+</script>
+</html>

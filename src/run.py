@@ -111,6 +111,7 @@ def measured_run(arguments):
             refuse_code_from(options.copy_of)
         # --commits leaves out failed runs: half a run would look like a cheap commit.
         if succeeded or not options.copy_of:
+            meter.is_server_run = options.stopped_is_done or stopped_by is not None
             if options.hide_script:
                 # Its line numbers are today's, so they must not be matched to old code.
                 meter.cost_by_line = {
@@ -166,6 +167,8 @@ def result_for_json(result, limit=MOST_LINES_REPORTED):
         answer["dollars_note"] = result["price_note"]
     if "note" in result:
         answer["note"] = result["note"]
+    if "startup" in result:
+        answer["startup"] = result["startup"]
     if "waiting" in result:
         answer["waiting"] = result["waiting"]
     if "page" in result:

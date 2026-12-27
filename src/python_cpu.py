@@ -217,10 +217,33 @@ class CpuMeter:
         self.line_timer = LineTimer(paths, self._split_between_lines)
         self.threads = ThreadSampler(paths, self)
         self.uses_thread_clock = False
+        self.startup = None  # what was spent before the program listened for connections
+        self.original_listen = socket.socket.listen
+
+    def _note_listening(self):
+        if self.startup is None:
+            used = (cpu_nanoseconds() - self.process_time_at_start) / 1e9
+            self.startup = (used, dict(self.cost_by_line))
+
+    def _watch_for_listening(self):
+        """Notes the moment a server begins to listen.
+
+        A sample cannot be relied on for this: while the main thread waits, it may not run for half
+        a second, and other threads have answered many requests by then.
+        """
+        original, note = self.original_listen, self._note_listening
+
+        def listen(listener, *arguments):
+            original(listener, *arguments)
+            if listener.family in (socket.AF_INET, socket.AF_INET6):
+                note()
+
+        socket.socket.listen = listen
 
     def start(self):
         self.process_time_at_start = cpu_nanoseconds()
         self.threads.start()
+        self._watch_for_listening()
         self.last_cpu_time = cpu_nanoseconds() / 1e9
         signal.signal(signal.SIGPROF, self._sample)
         signal.setitimer(signal.ITIMER_PROF, SAMPLE_SECONDS, SAMPLE_SECONDS)
@@ -239,6 +262,8 @@ class CpuMeter:
                 # Timing slows down every call a library makes, so do not stay in one.
                 self.line_timer.finish_early()
             return
+        if self.startup is None:
+            self._note_if_listening()
         # Weight by elapsed CPU time: one long C call delivers only one signal.
         now = self._main_cpu_seconds()
         elapsed = now - self.last_cpu_time
@@ -258,6 +283,13 @@ class CpuMeter:
             wanted_nanoseconds = int(3 * elapsed * 1e9)
         clock = time.thread_time_ns if self.uses_thread_clock else None
         self.line_timer.start(repo_frame, wanted_nanoseconds, clock=clock)
+
+    def _note_if_listening(self):
+        # For servers that listen without Python's own sockets, such as uvicorn with uvloop.
+        before = self._main_cpu_seconds()
+        if has_listening_socket():
+            self._note_listening()
+        self.last_cpu_time += self._main_cpu_seconds() - before  # the look is not the program's
 
     def _main_cpu_seconds(self):
         return time.thread_time() if self.uses_thread_clock else cpu_nanoseconds() / 1e9
@@ -294,6 +326,7 @@ class CpuMeter:
 
     def stop(self):
         signal.setitimer(signal.ITIMER_PROF, 0)
+        socket.socket.listen = self.original_listen
         signal.signal(signal.SIGPROF, signal.SIG_IGN)
         if self.line_timer.active:
             self.line_timer.finish_early()
