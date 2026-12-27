@@ -82,7 +82,10 @@ cost-blame: 383 ms of CPU time
    20 ms   5%  56bfb46 Ana    shop.py:6   return [{"id": n, "user": n % 4000, "total": n % 97} for n in range(150000)]
 ```
 
-Each run also saves a heatmap page of your file and prints where it is.
+Each run also saves a heatmap page and prints where it is. It lists the most expensive lines of your whole
+project, and **Save picture** makes an image of the worst one to share.
+
+**Your tests are a fine place to start:** `git cost-blame pytest` or `git cost-blame npm test`.
 
 `--commits` draws the heatmap in your terminal, and as a web page with every line and dollars.
 
@@ -204,6 +207,7 @@ jobs:
       - uses: cost-blame/cost-blame@main
         with:
           run: python bench.py   # what to measure
+          # runs-a-month: 5000000   # with machine: what the change costs a month
           # fail: true           # block the pull request, instead of only warning
 ```
 
@@ -214,6 +218,7 @@ jobs:
 | **Python** | `git cost-blame --commits app.py` |
 | **TypeScript, JavaScript** | `git cost-blame --commits app.ts` or `node --your-flags app.js` |
 | **Go** | `git cost-blame --commits go run ./cmd/shop` |
+| **Tests** | `git cost-blame pytest` or `git cost-blame npm test` |
 | **Go benchmarks** | `git cost-blame --commits go test -bench=. -benchtime=1000x ./shop` |
 | **Rust** | `git cost-blame --commits cargo run --bin shop` |
 
@@ -222,7 +227,8 @@ jobs:
 `git cost-blame` and `git cost-blame compare` take the same commands. Python programs use your project's own
 `.venv`.
 
-Time spent inside a library counts toward **your line that called it**.
+Time spent inside a library counts toward **your line that called it**. For Python, time spent waiting on a
+network, a database or a sleep is listed too, apart from CPU time.
 
 ## Good to know
 

@@ -1,7 +1,7 @@
 {
   "name": "cost-blame",
   "displayName": "cost-blame",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Finds the lines of code that cost the most to run, and proves whether an edit made them cheaper",
   "author": { "name": "cost-blame", "url": "https://github.com/cost-blame" },
   "homepage": "https://github.com/cost-blame/cost-blame",

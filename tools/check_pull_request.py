@@ -22,6 +22,11 @@ def main():
             stop("could not get the commit before this one. Set `fetch-depth: 2` on actions/checkout.")
     machine = os.environ.get("COST_BLAME_MACHINE", "")
     price = [f"--machine={machine}"] if machine else []
+    monthly = os.environ.get("COST_BLAME_RUNS_A_MONTH", "").replace(",", "").replace("_", "").strip()
+    if monthly and not (monthly.isdigit() and int(monthly) > 0):
+        stop("runs-a-month must be a whole number, such as 5000000")
+    if monthly and not machine:
+        stop("runs-a-month also needs machine, such as: machine: m7i.large")
     measured = subprocess.run(
         [sys.executable, COST_BLAME, "compare", "--json", "--yes", "--with=HEAD^1", *price, *command],
         stdout=subprocess.PIPE, encoding="utf-8")
@@ -30,7 +35,7 @@ def main():
     result = json.loads(measured.stdout)
 
     with open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a", encoding="utf-8") as summary:
-        summary.write(describe(result, shlex.join(command)))
+        summary.write(describe(result, shlex.join(command), int(monthly or 0)))
     if result["verdict"] == "more expensive":
         is_error = os.environ.get("COST_BLAME_FAIL", "").lower() == "true"
         annotate("error" if is_error else "warning", result)
@@ -43,7 +48,15 @@ def stop(reason):
     sys.exit(1)
 
 
-def describe(result, command):
+def a_month(result, monthly):
+    """What the change means for the bill, from how often the user says the program runs."""
+    old, new = (result[name]["dollars"] / result["priced_runs"] * monthly for name in ("before", "now"))
+    word = "more" if new > old else "less"
+    return (f"**About ${abs(new - old):,.2f} {word} a month** (estimate: {monthly:,} runs a month on "
+            f"{html.escape(result['machine'])}, CPU time only).")
+
+
+def describe(result, command, monthly=0):
     """The summary that GitHub shows on the page of the check."""
     before, now = result["before"], result["now"]
     rows = [f"## {HEADINGS[result['verdict']]}", "",
@@ -51,7 +64,10 @@ def describe(result, command):
             f"({result['change']:+.0%}), the middle of {result['runs']} runs each.", "",
             f"<code>{html.escape(command)}</code>", ""]
     if "dollars" in now:
-        rows += [f"In dollars: ${before['dollars']:,.4g} → ${now['dollars']:,.4g} (estimate).", ""]
+        if monthly and result["verdict"] != "no clear difference":
+            rows += [a_month(result, monthly), ""]
+        rows += [f"In dollars: ${before['dollars']:,.4g} → ${now['dollars']:,.4g} for "
+                 f"{result['priced_runs']:,.0f} runs on {html.escape(result['machine'])} (estimate).", ""]
     if result["verdict"] == "no clear difference":
         rows += ["Within noise.", ""]
     if result["same_output"] is False:

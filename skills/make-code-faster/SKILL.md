@@ -16,7 +16,7 @@ compares, and `git cost-blame --commits 5 --yes PROGRAM` searches the history. I
 user to install it from https://github.com/cost-blame/cost-blame.
 
 1. Find a command that does realistic work for about a second or more, such as
-   `["python", "report.py"]`, `["go", "test", "-bench=.", "-benchtime=1000x", "."]` or
+   `["python", "report.py"]`, `["pytest"]`, `["npm", "test"]`, `["go", "test", "-bench=.", "-benchtime=1000x", "."]` or
    `["cargo", "run"]`. If there is none, write a small benchmark script. The tools run the program
    for real and more than once, so never use a command that sends, deletes or charges anything.
    For a Python program, first ask the user whether they want memory measured as well as CPU time.
@@ -35,5 +35,7 @@ user to install it from https://github.com/cost-blame/cost-blame.
 5. Run the project's tests.
 6. Tell the user which line it was, what you changed, the numbers from `compare`, and where the heatmap is.
 
-Only CPU time is measured. If the total is much shorter than the program takes, it is waiting for a
-network, a disk or a database, and these tools cannot show where.
+Costs are CPU time. For Python, a result also lists the lines that waited for a network, a disk or a
+database. Tell the user about them: that is often the bigger win. Never add the two together. For other
+languages, if the total is much shorter than the program takes, it is waiting, and these tools cannot
+show where.

@@ -1,8 +1,9 @@
 # cost-blame
 
 A git subcommand that shows what each line of code costs to run, as a heatmap
-across commits. One Python file (`cost-blame`), standard library only.
+across commits. Installed as one Python file (`git-cost-blame`), standard library only.
 
+- Edit `src/`, never `git-cost-blame`, then `python3 tools/build.py`. `CONTRIBUTING.md` says what is where.
 - Test: `python3 -m unittest -v`. Demo: `./demo.sh`.
 - After changing how anything is measured: `python3 accuracy/check.py`, on a quiet computer.
 - Keep the code explicit: descriptive names, intermediate variables, plain if/else.
@@ -14,7 +15,7 @@ across commits. One Python file (`cost-blame`), standard library only.
   that format cannot say that a measurement may take longer than a minute.
 - The names in the `--json` output are a promise to other people's scripts. Add to them, do not rename.
 - The README is for starting. Details go in `docs/guide.md`.
-- Prices sit in `git-cost-blame` between two marker lines. Do not edit them there: run `python3
+- Prices sit in `src/prices.py` between two marker lines. Do not edit them there: run `python3
   prices/update.py` before a release, and look at what it says has changed.
 - Never ask users to install or configure something that cost-blame can do itself.
 - memray's version and fingerprints: `python3 tools/update_memray.py`, then test on 3.11 and later.

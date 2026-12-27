@@ -14,11 +14,13 @@ import html
 import json
 import os
 import re
+import subprocess
 import sys
 import urllib.parse
 import urllib.request
 
-TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "git-cost-blame")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PART = os.path.join(ROOT, "src", "prices.py")
 BEGIN = "# --- Prices, written by prices/update.py ---\n"
 END = "# --- End of prices ---\n"
 MOST_CPUS = 64
@@ -56,6 +58,10 @@ PC_CHIPS = [
     ("Ryzen 9 9950X", 32, 170),
 ]
 
+
+
+def build():
+    subprocess.run([sys.executable, os.path.join(ROOT, "tools", "build.py")], check=True)
 
 def read(url):
     request = urllib.request.Request(url, headers={"User-Agent": "price-table-update"})
@@ -210,7 +216,7 @@ def main():
         table += [f'    "{name}": """\n', *[line + "\n" for line in in_order(families)], '""",\n']
     table.append("}\n")
 
-    with open(TOOL, encoding="utf-8") as source:
+    with open(PART, encoding="utf-8") as source:
         code = source.read()
     before, rest = code.split(BEGIN)
     old_table, after = rest.split(END)
@@ -221,8 +227,9 @@ def main():
     changed = [line for line in without_date(new_table) if line not in without_date(old_table)]
     print("\n".join(changed) or "No price has changed.")
     if "--check" not in sys.argv:
-        with open(TOOL, "w", encoding="utf-8") as output:
+        with open(PART, "w", encoding="utf-8") as output:
             output.write(before + BEGIN + new_table + END + after)
+        build()
 
 
 if __name__ == "__main__":

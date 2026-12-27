@@ -50,7 +50,7 @@ import warnings
 import zipfile
 from collections import defaultdict
 
-VERSION = "0.1.2"
+VERSION = "0.2.0"
 MCP_SERVER_INFO = {"name": "cost-blame", "version": VERSION}
 GITHUB_REPO = "cost-blame/cost-blame"
 SAMPLE_SECONDS = 0.005
@@ -72,6 +72,10 @@ MEMORY_LAUNCHER = (
     "with module.measured_run(sys.argv[2:]) as run: run()")
 MISSED_PEAK_SHARE = 0.8
 OLDEST_PYTHON_FOR_MEMRAY = (3, 11)  # with 3.9, it loses the line number of some allocations
+WAIT_SAMPLE_SECONDS = 0.01
+MOSTLY_WAITING = 0.2  # using less of the CPU than this share of the time
+WAITING_WORTH_REPORTING = 0.1  # seconds
+FILES_ON_PAGE = 8  # more would make the page slow to open
 VERSIONS_KEPT = 100
 COMMITS_BY_DEFAULT = 3
 COMMITS_SETTING = "cost-blame.commits"
@@ -582,6 +586,10 @@ class LineTimer:
         self.lines_timed += 1
 
     def _on_call(self, frame, _event, _argument):
+        if not self.active:
+            # A test or debugger saved this tracer while timing, and put it back later.
+            sys.settrace(None)
+            return None
         self._add_time(time.perf_counter_ns())
         is_repo_code = self.paths.lookup(frame.f_code.co_filename) is not None
         if is_repo_code and line_of(frame) == self.first_line:
@@ -733,7 +741,7 @@ class CpuMeter:
     def _charge(self, line, seconds):
         filename, line_number = line
         path = self.paths.lookup(filename)
-        if path is not None and line_number is not None:
+        if path is not None and line_number:  # Python says line 0 for an empty module
             self.cost_by_line[(path, line_number)] += seconds
 
     def stop(self):
@@ -741,6 +749,60 @@ class CpuMeter:
         signal.signal(signal.SIGPROF, signal.SIG_IGN)
         if self.line_timer.active:
             self.line_timer.finish_early()
+
+
+class WaitWatcher:
+    """Notes where the main thread waits, for example on a network, a database or a sleep.
+
+    A second thread looks at the main one every few milliseconds. It does not interrupt it, as a
+    signal would. Time counts as waiting only while the whole program is hardly using the CPU.
+    """
+
+    def __init__(self, paths):
+        self.paths = paths
+        self.seconds_by_line = defaultdict(float)
+        self.is_finished = threading.Event()
+        self.main_thread = threading.get_ident()
+        self.thread = threading.Thread(target=self._watch, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        self.is_finished.set()
+        self.thread.join()
+
+    def _watch(self):
+        clock, cpu = time.perf_counter(), time.process_time()
+        line = None
+        while not self.is_finished.wait(WAIT_SAMPLE_SECONDS):
+            now, cpu_now = time.perf_counter(), time.process_time()
+            elapsed, used = now - clock, cpu_now - cpu
+            clock, cpu = now, cpu_now
+            frame = sys._current_frames().get(self.main_thread)
+            frame = self.paths.nearest_frame(frame)
+            previous, line = line, None
+            if frame is not None and frame.f_lineno:
+                line = (self.paths.lookup(frame.f_code.co_filename), frame.f_lineno)
+            # On the same line both times, so that a line that only just began is not blamed.
+            if line is not None and line == previous and used < MOSTLY_WAITING * elapsed:
+                self.seconds_by_line[line] += elapsed - used
+
+    def report(self, root):
+        """The lines that waited, longest first. None if there was too little waiting to matter."""
+        total = sum(self.seconds_by_line.values())
+        if total < WAITING_WORTH_REPORTING:
+            return None
+        lines = []
+        ordered = sorted(self.seconds_by_line.items(), key=lambda item: -item[1])
+        for (path, number), seconds in ordered[:LINES_AFTER_COMPARE]:
+            try:
+                with open(os.path.join(root, path), encoding="utf-8", errors="replace") as source:
+                    code = split_lines(source.read())[number - 1].strip()
+            except (OSError, IndexError):
+                continue
+            lines.append({"path": path, "line": number, "seconds": seconds, "code": code})
+        return {"total": total, "lines": lines}
 
 
 @contextlib.contextmanager
@@ -1077,6 +1139,9 @@ def measured_run(arguments):
 
     # Runs even if the script raises or calls sys.exit, which then carry on as normal.
     succeeded = False
+    watcher = None if options.mem or options.copy_of else WaitWatcher(paths)
+    if watcher:
+        watcher.start()
     meter.start()
     try:
         if options.module:
@@ -1090,6 +1155,9 @@ def measured_run(arguments):
         raise
     finally:
         meter.stop()
+        if watcher:
+            watcher.stop()
+            meter.waiting = watcher.report(paths.root)
         if options.copy_of and succeeded:
             refuse_code_from(options.copy_of)
         # --commits leaves out failed runs: half a run would look like a cheap commit.
@@ -1147,6 +1215,8 @@ def result_for_json(result, limit=MOST_LINES_REPORTED):
         answer["dollars_note"] = result["price_note"]
     if "note" in result:
         answer["note"] = result["note"]
+    if "waiting" in result:
+        answer["waiting"] = result["waiting"]
     if "page" in result:
         answer["page"] = result["page"]
     return answer
@@ -1178,6 +1248,7 @@ def choose_python(options):
     cost-blame may be installed with a Python of its own, which does not have them. Also takes the
     word `python` off the command, as in `cost-blame python app.py`.
     """
+    use_typed_command(options)
     named_python = None
     if re.fullmatch(r"python[\d.]*", os.path.basename(options.target)):
         named_python = options.target
@@ -1211,6 +1282,8 @@ def choose_python(options):
             python = shutil.which("python3", path=os.pathsep.join(search))
         if python is None and named_python is not None:
             fail(f"could not find {named_python}")
+    if python is None and options.module and options.target == "pytest":
+        python = python_of_program("pytest")
     if python is None or python == sys.executable:
         return sys.executable
     checked = subprocess.run([python, "-c", "import sys; print(sys.version_info >= (3, 9))"],
@@ -1218,6 +1291,77 @@ def choose_python(options):
     if checked.stdout.strip() != "True":
         fail(f"{python} does not work, or is older than Python 3.9")
     return python
+
+
+PACKAGE_RUNNERS = ("npm", "pnpm", "yarn")
+SHELL_SYNTAX = re.compile(r"&&|\|\||[;|<>`$*]")
+# Test runners that start more processes by default. Only the first one can be measured.
+ONE_PROCESS_FLAGS = {"jest": ["--runInBand"], "vitest": ["--pool=threads"]}
+
+
+def use_typed_command(options):
+    """Turns what people type, such as `pytest` or `npm test`, into something to measure."""
+    if options.module:
+        return
+    if options.target == "pytest" and not os.path.exists(options.target):
+        options.module = True
+    elif options.target in PACKAGE_RUNNERS and not os.path.exists(options.target):
+        words = package_script_command(options.target, options.target_arguments)
+        options.target, options.target_arguments = words[0], words[1:]
+
+
+def package_script_command(runner, arguments):
+    """The Node command behind `npm test` or `npm run name`, from package.json."""
+    if arguments[:1] == ["run"]:
+        arguments = arguments[1:]
+    name, extra = (arguments[0], arguments[1:]) if arguments else ("", [])
+    try:
+        with open("package.json", encoding="utf-8") as source:
+            script = json.load(source)["scripts"][name]
+        words = shlex.split(script)
+    except (OSError, ValueError, KeyError, TypeError):
+        fail(f"there is no script called {printable(name) or 'that'} in package.json here")
+    while words and re.fullmatch(r"[A-Za-z_]\w*=.*", words[0]):
+        variable, _equals, value = words.pop(0).partition("=")
+        os.environ[variable] = value
+    if extra[:1] == ["--"]:
+        extra = extra[1:]
+    hint = f"`{runner} {name}` runs: {printable(script)}\n  Give the part to measure, such as: " \
+           "git cost-blame node app.js"
+    if not words or SHELL_SYNTAX.search(script):
+        fail(hint)
+    program, rest = words[0], words[1:]
+    if program == "node":
+        if "--test" in rest:
+            rest = [*node_test_flags(), *rest]
+        return ["node", *rest, *extra]
+    installed = os.path.join("node_modules", ".bin", program)
+    if not os.path.exists(installed) or not is_node_script(installed):
+        fail(hint)
+    path = os.path.relpath(os.path.realpath(installed))
+    return ["node", path, *rest, *ONE_PROCESS_FLAGS.get(program, []), *extra]
+
+
+def node_test_flags():
+    """Makes `node --test` run the tests itself, instead of in processes that are not measured."""
+    for flag in ("--test-isolation=none", "--experimental-test-isolation=none"):
+        if subprocess.run(["node", flag, "--version"], capture_output=True).returncode == 0:
+            return [flag]
+    return []
+
+
+def is_node_script(path):
+    return os.path.realpath(path).endswith(JAVASCRIPT_ENDINGS) or "node" in read_first_line(path)
+
+
+def python_of_program(name):
+    """The Python that an installed command such as pytest starts with, or None."""
+    program = shutil.which(name)
+    first_line = read_first_line(program) if program else ""
+    words = str(first_line).lstrip("#!").split()
+    if words and os.path.isabs(words[0]) and "python" in os.path.basename(words[0]):
+        return words[0]
+    return None
 
 
 def has_own_environment():
@@ -2624,10 +2768,12 @@ def save_profile(meter, root, destination, history_path, kind, version, script_p
         result["price_note"] = price_note(machine)
     if getattr(meter, "note", None):
         result["note"] = meter.note
+    if getattr(meter, "waiting", None):
+        result["waiting"] = meter.waiting
     if not options.copy_of:
         add_owners(root, result["lines"][:LINES_AFTER_RUN])
         page = save_run_page(os.path.dirname(destination), root, kind, version, meter.total, files,
-                             script_path, options)
+                             script_path, options, result.get("waiting"))
         if page:
             result["page"] = page
     if options.scratch:
@@ -2638,32 +2784,43 @@ def save_profile(meter, root, destination, history_path, kind, version, script_p
     print("\n" + "\n".join(run_report(result, LINES_AFTER_RUN, use_color)), file=sys.stderr)
 
 
-def save_run_page(folder, root, kind, version, total, files, script_path, options):
-    """A heatmap of this run alone: one column, for the file that cost the most.
+def save_run_page(folder, root, kind, version, total, files, script_path, options, waiting=None):
+    """A heatmap of this run alone: one column. The file that cost the most comes first.
 
     It goes in the git folder, as nobody asked for a new file in theirs. Returns its path, or None.
     """
     if not files:
         return None
-    path = max(files, key=lambda name: (sum(files[name]["lines"].values()), name == script_path))
-    try:
+    cost_by_file = {name: sum(measured["lines"].values()) for name, measured in files.items()}
+    paths = sorted(files, key=lambda name: (cost_by_file[name], name == script_path), reverse=True)
+    # What the other kind measured, if it was measured on this very code.
+    earlier = None
+    other = "cpu" if kind == "mem" else "mem"
+    other_path = os.path.join(folder, f"{other}.json")
+    if os.path.isfile(other_path):
+        with open(other_path) as source:
+            earlier = json.load(source)
+        shared = [name for name in files if name in earlier["files"]]
+        if any(earlier["files"][name]["hash"] != files[name]["hash"] for name in shared):
+            earlier = None
+
+    def column_of(path):
         with open(os.path.join(root, path), encoding="utf-8", errors="replace") as source:
             code = source.read().replace("\r\n", "\n")
         column = new_version(version, code)
         column["lines"][kind] = files[path]["lines"]
         column["total"][kind] = total
-        # Keeps the other kind on the page, if it was measured on this very code.
-        other = "cpu" if kind == "mem" else "mem"
-        other_path = os.path.join(folder, f"{other}.json")
-        if os.path.isfile(other_path):
-            with open(other_path) as source:
-                earlier = json.load(source)
-            shared = [name for name in files if name in earlier["files"]]
-            is_same_code = all(earlier["files"][name]["hash"] == files[name]["hash"] for name in shared)
-            if path in shared and is_same_code:
-                column["lines"][other] = earlier["files"][path]["lines"]
-                column["total"][other] = earlier["total"]
-        data = map_data(root, path, [column], options, choose_machine(root, options))
+        if earlier is not None and path in earlier["files"]:
+            column["lines"][other] = earlier["files"][path]["lines"]
+            column["total"][other] = earlier["total"]
+        return [column]
+
+    try:
+        machine = choose_machine(root, options)
+        data = map_data(root, paths[0], column_of(paths[0]), options, machine)
+        add_other_files(data, root, paths[1:], column_of, options, machine)
+        if waiting:
+            data["waiting"] = waiting
         page = os.path.join(folder, "run.html")
         write_map(data, page)
     except OSError:
@@ -2701,6 +2858,12 @@ def run_report(result, limit, use_color=False):
         rows.append("  This was a short run, so small lines are uncertain. Give it more work.")
     if "price_note" in result:
         rows += ["", result["price_note"]]
+    if "waiting" in result:
+        rows += ["", f"Also spent {format_cost(result['waiting']['total'], 'seconds')} waiting, "
+                     "which is not CPU time:"]
+        for line in result["waiting"]["lines"]:
+            rows.append(f"  {format_cost(line['seconds'], 'seconds'):>8}  "
+                        f"{printable(line['path'])}:{line['line']}  {printable(line['code'])[:100]}")
     if "note" in result:
         rows += ["", result["note"]]
     if "page" in result:
@@ -3215,9 +3378,17 @@ def map_data(root, path, versions, options, machine):
     columns = []
     for version in versions:
         columns.append({key: version[key] for key in ("label", "subject", "author", "total")})
-    return {"path": path, "versions": columns, "rows": rows,
+    return {"path": path, "project": os.path.basename(root), "versions": columns, "rows": rows,
             "machine": machine, "pricesReadOn": PRICES_READ_ON,
             "dollarsAsked": shows_dollars(root, options)}
+
+
+def add_other_files(data, root, paths, versions_of, options, machine):
+    """Puts more files on the page, so that the costliest lines of the project can be found."""
+    data["otherFiles"] = []
+    for path in paths[:FILES_ON_PAGE - 1]:
+        other = map_data(root, path, versions_of(path), options, machine)
+        data["otherFiles"].append({key: other[key] for key in ("path", "project", "versions", "rows")})
 
 
 def write_map(data, output_path):
@@ -3501,6 +3672,10 @@ def command_commits(arguments):
     output_path = os.path.abspath(
         options.output or os.path.basename(file_to_draw) + ".cost.html")
     data = map_data(root, file_to_draw, versions, options, machine)
+    others = sorted((path for path in cost_by_file if path != file_to_draw and cost_by_file[path] > 0),
+                    key=cost_by_file.get, reverse=True)
+    add_other_files(data, root, others, lambda path: versions_at(root, path, measured, kinds),
+                    options, machine)
     write_map(data, output_path)
     if file_to_draw != script_path and not options.file:
         print(f"\nDrawing {file_to_draw}, the most expensive file. Use --file to pick another.")
@@ -4060,6 +4235,7 @@ def command_compare(arguments):
             "verdict": compare_runs(results["before"], results["now"]),
             "change": round(now["total"] / max(before["total"], 1e-9) - 1, 4),
             "same_output": same_output, "compared_with": commit, "runs": options.runs,
+            **({"priced_runs": machine["runs"], "machine": machine["name"]} if machine else {}),
             "before": result_for_json(before, LINES_AFTER_RUN),
             "now": result_for_json(now, LINES_AFTER_RUN)}, indent=2), file=json_output, flush=True)
 
@@ -4208,7 +4384,8 @@ Use when code is slow or expensive to run: finds the slow line, and proves that 
 4. Run the project's tests: these tools do not check that the code is correct.
 If a result says that no machine was chosen, ask the user which machine their code runs on, and call
 set_machine. Never choose it for them.
-Costs are CPU time. Waiting for a network, a disk or a database is not in them.
+Costs are CPU time. Waiting for a network, a disk or a database is not in them. For Python it is
+listed separately, and it is often the bigger win.
 Every tool really runs the program, so do not use one that sends, deletes or charges anything."""
 COMMAND_SCHEMA = {
     "type": "array", "items": {"type": "string"}, "minItems": 1,
@@ -4234,7 +4411,8 @@ MCP_TOOLS = [
     {"name": "measure", "title": "Find the most expensive lines",
      "description": "Runs a program as it is now, uncommitted edits included, and lists the lines "
                     "that use the most CPU time or memory, and who wrote them. Saves a heatmap page "
-                    "for the user. For Python, JavaScript, TypeScript, Go and Rust.",
+                    "for the user. For Python, JavaScript, TypeScript, Go and Rust. A test command such "
+                    "as pytest or npm test works. For Python it also lists lines that wait.",
      "inputSchema": {
          "type": "object", "required": ["command"], "additionalProperties": False,
          "properties": {
@@ -4652,6 +4830,7 @@ input[type="number"],select{font:inherit;padding:6px 8px;border:1px solid var(--
 input[type="number"]{width:90px}
 #runs{width:118px}
 select{max-width:200px;min-height:36px}
+#share{border:1px solid var(--line);border-radius:8px;background:var(--surface)}
 #prices{display:flex;flex-wrap:wrap;gap:6px 16px;margin:-2px 0 12px}
 .scroll{overflow-x:auto;background:var(--surface);border:1px solid var(--line);border-radius:10px}
 table{border-collapse:separate;border-spacing:2px;font-variant-numeric:tabular-nums}
@@ -4675,8 +4854,20 @@ tfoot td.code{font:600 12px system-ui,sans-serif;text-align:left}
 .legend span{display:inline-flex;align-items:center;gap:6px}
 .ramp{width:90px;height:12px;border-radius:3px}
 [hidden]{display:none!important}
+#top,#waiting{margin:0 0 14px}
+h2{font-size:13px;font-weight:600;margin:0 0 6px}
+.lines{list-style:none;margin:0;padding:0;background:var(--surface);border:1px solid var(--line);border-radius:10px}
+.lines li+li{border-top:1px solid var(--line)}
+.lines li>div{padding:9px 14px}
+.lines li>*{display:grid;grid-template-columns:80px 40px minmax(0,1fr) minmax(0,1.4fr);gap:10px;width:100%;text-align:left;font-size:13px;font-variant-numeric:tabular-nums;align-items:baseline}
+.lines li>*>*{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lines .cost{font-weight:700}
+.lines .share,.lines .place{color:var(--muted)}
+.lines code{font:12.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+tr.picked td.code,tr.picked td.number{background:#2c2c2c;color:var(--ink)}
 #tip{position:fixed;z-index:4;max-width:280px;padding:9px 11px;border-radius:8px;background:var(--ink);color:var(--page);font-size:13px;pointer-events:none}
 @media (max-width:599px){.code{max-width:140px}td.code{font-size:11px}td.cell{min-width:66px}td{padding:0 4px}
+ .lines li>*{grid-template-columns:auto auto minmax(0,1fr);gap:2px 10px}.lines code{grid-column:1/-1}
  .indent{font-size:.4em}}
 </style>
 <main>
@@ -4684,7 +4875,9 @@ tfoot td.code{font:600 12px system-ui,sans-serif;text-align:left}
 <div class="controls">
  <div class="modes"><button data-mode="cpu">CPU</button><button data-mode="mem">Memory</button><button data-mode="dollars">Dollars</button></div>
  <label><input id="hot" type="checkbox"> Big lines only</label>
+ <label id="fileBox" hidden>File <select id="file"></select></label>
  <button id="jump">Go to ★</button>
+ <button id="share">Save picture</button>
 </div>
 <div id="prices" hidden>
  <label>Runs on <select id="provider"></select></label>
@@ -4693,6 +4886,8 @@ tfoot td.code{font:600 12px system-ui,sans-serif;text-align:left}
  <label id="runsBox">× <input id="runs" type="number" min="1" inputmode="numeric"> runs</label>
  <label id="billBox">Monthly bill for <span id="billVersion"></span> $<input id="bill" type="number" min="0" inputmode="decimal"></label>
 </div>
+<div id="top" hidden><h2>Most expensive lines</h2><ol id="topLines" class="lines"></ol></div>
+<div id="waiting" hidden><h2 id="waitingTitle"></h2><ol id="waitingLines" class="lines"></ol></div>
 <div class="scroll"><table id="table"></table></div>
 <div class="legend"><span>Low <i class="ramp" id="ramp"></i> High</span><span>★ Most expensive</span><span>– Too quick to be caught</span><span>Striped: not in that commit</span><span id="changeKey"></span></div>
 <p id="note" style="font-size:13px;margin-top:10px"></p>
@@ -4703,7 +4898,10 @@ const DATA = __DATA__;
 const RAMPS = __RAMPS__; // a different one for CPU, memory and dollars
 const ELSEWHERE = "Time outside the lines of this file";
 const byId = (id) => document.getElementById(id);
-const versions = DATA.versions, last = versions.length - 1, base = Math.max(0, last - 1);
+const files = [DATA, ...(DATA.otherFiles ?? [])];
+let shown = DATA;  // the file in the table
+let versions = DATA.versions;
+const last = versions.length - 1, base = Math.max(0, last - 1);
 let mode = versions.some((v) => "cpu" in v.total) ? "cpu" : "mem";
 byId("title").textContent = DATA.path;
 
@@ -4823,6 +5021,9 @@ function drawTable() {
   table.replaceChildren();
   byId("summary").textContent = "";
   byId("note").textContent = "";
+  const costliest = rate === null ? [] : costliestLines(kind, rate);
+  drawTop(costliest);
+  byId("share").hidden = costliest.length === 0;
   if (rate === null) { add(add(table, "tr"), "td", "code message", whatIsMissing()); return; }
 
   if (!versions.some((v) => kind in v.total)) {
@@ -4831,7 +5032,7 @@ function drawTable() {
   }
 
   const totals = versions.map((v) => kind in v.total ? v.total[kind] * rate : null);
-  const costs = DATA.rows.map((row) => row[kind].map((c) => c === null ? null : c * rate));
+  const costs = shown.rows.map((row) => row[kind].map((c) => c === null ? null : c * rate));
   const highest = Math.max(1e-9, ...costs.flat().filter((c) => c !== null));
   const heaviest = versions.map((_, at) => Math.max(...costs.map((c) => c[at] ?? 0)));
   const compared = last > 0 && totals[last] !== null && totals[last - 1] !== null;
@@ -4859,10 +5060,11 @@ function drawTable() {
   if (last > 0) add(add(head, "th", "", "Change"), "small", "", "latest commit");
 
   const body = add(table, "tbody");
-  DATA.rows.forEach((row, rowIndex) => {
+  shown.rows.forEach((row, rowIndex) => {
     const rowCosts = costs[rowIndex];
     if (byId("hot").checked && !isHot(rowCosts)) return;
     const tr = add(body, "tr", row.number === null ? "removed" : "");
+    tr.dataset.row = rowIndex;
     add(tr, "td", "number", row.number ?? "–");
     addCode(tr, row.code);
     rowCosts.forEach((cost, at) => {
@@ -4916,6 +5118,106 @@ function drawTable() {
   }
 }
 
+function showFile(index) {
+  shown = files[index];
+  versions = shown.versions;
+  byId("title").textContent = shown.path;
+  byId("file").value = index;
+  draw();
+  document.querySelector(".scroll").scrollLeft = 1e6;
+}
+// The costliest lines of every file, in the newest commit that was measured this way.
+function costliestLines(kind, rate) {
+  const lines = [];
+  files.forEach((file, fileIndex) => {
+    const at = file.versions.findLastIndex((v) => kind in v.total);
+    file.rows.forEach((row, rowIndex) => {
+      const cost = at < 0 || row.number === null ? 0 : (row[kind][at] ?? 0) * rate;
+      if (cost > 0) lines.push({file, fileIndex, row, rowIndex, cost, total: file.versions[at].total[kind] * rate});
+    });
+  });
+  return lines.sort((a, b) => b.cost - a.cost);
+}
+const percentOf = (line) => Math.round(line.cost / (line.total || 1) * 100) + "%";
+function drawTop(lines) {
+  const list = byId("topLines");
+  list.replaceChildren();
+  byId("top").hidden = files.length < 2 || lines.length === 0;
+  for (const line of byId("top").hidden ? [] : lines.slice(0, 5)) {
+    const button = add(add(list, "li"), "button");
+    add(button, "span", "cost", format(line.cost));
+    add(button, "span", "share", percentOf(line));
+    add(button, "span", "place", `${line.file.path}:${line.row.number}`);
+    add(button, "code", "", line.row.code.trim());
+    button.addEventListener("click", () => {
+      byId("hot").checked = false;
+      showFile(line.fileIndex);
+      const tr = byId("table").querySelector(`tr[data-row="${line.rowIndex}"]`);
+      tr.classList.add("picked");
+      tr.scrollIntoView({block: "center"});
+    });
+  }
+}
+
+// A picture of the most expensive line, made to be posted.
+function pictureOf(line, kind, rate) {
+  const canvas = document.createElement("canvas");
+  [canvas.width, canvas.height] = [1200, 630];
+  const pen = canvas.getContext("2d"), ramp = RAMPS[mode], accent = ramp[ramp.length - 1];
+  const sans = "system-ui,-apple-system,sans-serif", mono = "ui-monospace,Menlo,Consolas,monospace";
+  const write = (text, x, y, size, color, weight = 400, font = sans) => {
+    pen.font = `${weight} ${size}px ${font}`;
+    pen.fillStyle = color;
+    let shownText = text;
+    while (shownText.length > 1 && pen.measureText(shownText).width > 1200 - x - 70) shownText = shownText.slice(0, -2) + "…";
+    pen.fillText(shownText, x, y);
+    return pen.measureText(shownText).width;
+  };
+  pen.fillStyle = "#0b0b0b";
+  pen.fillRect(0, 0, 1200, 630);
+  write(`The most expensive line in ${line.file.project}`, 70, 90, 30, "#9c9c9c");
+  const costWidth = write(format(line.cost) + period(), 66, 230, 120, accent, 800);
+  const what = mode === "mem" ? "of peak memory" : mode === "dollars" ? "of the cost" : "of the CPU time";
+  write(`${percentOf(line)} ${what}`, 100 + costWidth, 230, 34, "#efefef");
+  pen.fillStyle = "#171717";
+  pen.fillRect(70, 280, 1060, 110);
+  pen.fillStyle = accent;
+  pen.fillRect(70, 280, 8, 110);
+  write(line.row.code.trim(), 104, 346, 32, "#efefef", 500, mono);
+  write(`${line.file.path}:${line.row.number}  ·  ${line.row.owner}`, 70, 440, 26, "#9c9c9c");
+  const totals = line.file.versions.filter((v) => kind in v.total).map((v) => v.total[kind] * rate);
+  if (totals.length > 1) write(`Whole run: ${format(totals[0])} → ${format(totals[totals.length - 1])} over ${totals.length} commits`, 70, 490, 26, "#efefef");
+  if (mode === "dollars") write(byId("provider").value === BILL ? "Estimate from a monthly bill" : `Estimate: ${Number(byId("runs").value).toLocaleString("en-US")} runs${byId("provider").value === OWN ? "" : " on " + machine[0]}`, 70, 535, 22, "#9c9c9c");
+  ramp.forEach((color, index) => {
+    pen.fillStyle = color;
+    pen.fillRect(70 + index * 240 / ramp.length, 570, 240 / ramp.length + 1, 14);
+  });
+  write("cost-blame · git blame for what code costs to run", 330, 585, 22, "#9c9c9c");
+  return canvas;
+}
+byId("share").addEventListener("click", () => {
+  const kind = mode === "mem" ? "mem" : "cpu", rate = mode === "dollars" ? dollarRate() : 1;
+  const link = document.createElement("a");
+  link.download = `${DATA.project}-cost-blame.png`;
+  link.href = pictureOf(costliestLines(kind, rate)[0], kind, rate).toDataURL("image/png");
+  link.click();
+});
+if (files.length > 1) {
+  files.forEach((file, index) => { add(byId("file"), "option", "", file.path).value = index; });
+  byId("fileBox").hidden = false;
+}
+if (DATA.waiting) {
+  byId("waiting").hidden = false;
+  byId("waitingTitle").textContent = `Also waited ${DATA.waiting.total.toFixed(2)} s, not counted as CPU time`;
+  for (const line of DATA.waiting.lines) {
+    const row = add(add(byId("waitingLines"), "li"), "div");
+    add(row, "span", "cost", line.seconds.toFixed(2) + " s");
+    add(row, "span", "share", Math.round(line.seconds / DATA.waiting.total * 100) + "%");
+    add(row, "span", "place", `${line.path}:${line.line}`);
+    add(row, "code", "", line.code);
+  }
+}
+byId("file").addEventListener("change", () => showFile(Number(byId("file").value)));
 const tip = byId("tip");
 function showTip(event) {
   const cell = event.target.closest?.("[data-tip]");

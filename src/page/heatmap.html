@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cost-blame map</title>
+<style>
+@@heatmap.css@@</style>
+<main>
+<h1 id="title"></h1><p id="summary"></p>
+<div class="controls">
+ <div class="modes"><button data-mode="cpu">CPU</button><button data-mode="mem">Memory</button><button data-mode="dollars">Dollars</button></div>
+ <label><input id="hot" type="checkbox"> Big lines only</label>
+ <label id="fileBox" hidden>File <select id="file"></select></label>
+ <button id="jump">Go to ★</button>
+ <button id="share">Save picture</button>
+</div>
+<div id="prices" hidden>
+ <label>Runs on <select id="provider"></select></label>
+ <label id="machineBox"><select id="machine" aria-label="Machine"></select></label>
+ <label id="ownBox">$<input id="own" type="number" min="0" step="any" inputmode="decimal"> an hour for one CPU</label>
+ <label id="runsBox">× <input id="runs" type="number" min="1" inputmode="numeric"> runs</label>
+ <label id="billBox">Monthly bill for <span id="billVersion"></span> $<input id="bill" type="number" min="0" inputmode="decimal"></label>
+</div>
+<div id="top" hidden><h2>Most expensive lines</h2><ol id="topLines" class="lines"></ol></div>
+<div id="waiting" hidden><h2 id="waitingTitle"></h2><ol id="waitingLines" class="lines"></ol></div>
+<div class="scroll"><table id="table"></table></div>
+<div class="legend"><span>Low <i class="ramp" id="ramp"></i> High</span><span>★ Most expensive</span><span>– Too quick to be caught</span><span>Striped: not in that commit</span><span id="changeKey"></span></div>
+<p id="note" style="font-size:13px;margin-top:10px"></p>
+</main>
+<div id="tip" hidden></div>
+<script>
+@@heatmap.js@@</script>
+</html>

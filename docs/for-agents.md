@@ -40,7 +40,7 @@ Do not guess it for them.
 Which commit made it slow? `git-cost-blame --commits 5 --yes python app.py`
 
 Add `--json` to any of them for JSON. The program can also be `app.ts`, `node app.js`, `go run .`,
-`go test -bench=. -benchtime=1000x .` or `cargo run`. It counts CPU time, so waiting for a network or a
-database is not in it.
+`go test -bench=. -benchtime=1000x .`, `cargo run`, `pytest` or `npm test`. It counts CPU time. For Python,
+lines that waited for a network or a database are listed apart (`waiting` in JSON). Tell the user about them.
 
 Everything else: https://github.com/cost-blame/cost-blame/blob/main/docs/guide.md

@@ -9,6 +9,9 @@ inputs:
   machine:
     description: "Also show dollars, for the machine your code runs on, such as m7i.large"
     default: ""
+  runs-a-month:
+    description: "How often your program runs in a month, to show what a change costs a month. Needs machine."
+    default: ""
   fail:
     description: "Set to true to fail the check when it got more expensive. Otherwise it only warns."
     default: "false"
@@ -19,5 +22,6 @@ runs:
       env:
         COST_BLAME_RUN: ${{ inputs.run }}
         COST_BLAME_MACHINE: ${{ inputs.machine }}
+        COST_BLAME_RUNS_A_MONTH: ${{ inputs.runs-a-month }}
         COST_BLAME_FAIL: ${{ inputs.fail }}
       run: python3 "$GITHUB_ACTION_PATH/tools/check_pull_request.py"

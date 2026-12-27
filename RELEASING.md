@@ -17,7 +17,7 @@
 1. `python3 prices/update.py`, and look at what it says has changed.
 2. `python3 accuracy/check.py`, on a quiet computer.
 3. Change the version everywhere (a test checks this), and date it in `CHANGELOG.md`.
-4. When the tests are green: `git tag v0.1.2 && git push origin v0.1.2`
+4. When the tests are green: `git tag v0.2.0 && git push origin v0.2.0`
 
 The workflow tests again, makes the GitHub release that the installer downloads, publishes to PyPI, and
 lists the MCP server in the official registry.
@@ -25,7 +25,7 @@ lists the MCP server in the official registry.
 ## After the first release
 
 - README: `uv tool install cost-blame` and `pipx install cost-blame` now work. Use a version for the
-  Action (`@v0.1.2`), and offer `uvx cost-blame mcp`.
+  Action (`@v0.2.0`), and offer `uvx cost-blame mcp`.
 - Add the topic `gemini-cli-extension`, which lists it in Gemini's gallery.
 - Submit the plugin to the directories of [Claude](https://code.claude.com/docs/en/plugins),
   [OpenAI](https://developers.openai.com/plugins/deploy/submission) and [Cursor](https://cursor.com/marketplace).

@@ -38,6 +38,7 @@ git config cost-blame.machine aws-lambda   # something else for one project
 ```
 
 A pull request check has no such settings, so give the Action `machine: m7i.large`.
+Add `runs-a-month: 5000000` (how often your program runs) and it says what a change costs a month.
 
 cost-blame recognizes the computer it runs on, and you can pick another in the dropdown or with
 `--machine`. It knows about 1,300, with official prices:
@@ -62,6 +63,18 @@ measured, and leaves out memory, traffic and idle time. Have a discount? On the 
 your own price, or your monthly bill to split that over the lines.
 
 Prices are stored in cost-blame, with the date they were read, so it does not go online for them.
+
+## Test commands
+
+`git cost-blame pytest`, `python -m unittest` and `npm test` work as typed. For `npm test`, cost-blame runs
+the script from `package.json` if it is one command (`node --test`, Jest, Vitest or Mocha), in one process,
+so that everything is measured. A script with several steps is not guessed at: give it the step to measure.
+
+## Waiting
+
+For Python, a run also lists where the program waited: on a network, a database, a file or a sleep. It is
+shown apart from CPU time and never turned into dollars. It covers the main thread, and only moments when
+the whole program was hardly using the CPU. A busy computer can make waits look longer.
 
 ## Is it safe?
 
@@ -162,6 +175,7 @@ git cost-blame compare --json --yes app.py | jq .verdict
   each with `path`, `line`, `cost`, `share`, `code`, `commit` and `author`. The last two are `null` for a
   line that is not committed.
   `page` is a heatmap of this run, in the git folder, under `cost-blame/run.html`.
+  Python runs that waited also give `waiting`, with `total` seconds and `lines`.
 - **`compare`** gives `verdict` (`cheaper`, `more expensive` or `no clear difference`), `change` (-0.8 is
   80% less), `same_output` (`null` if it differs from run to run), `before` and `now`.
 - **`--commits`** gives `commits`, `biggest_rise` (`null` if there is none) and `page`, the heatmap.
