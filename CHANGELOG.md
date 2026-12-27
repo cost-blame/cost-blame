@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.1 (not released yet)
+## 0.2.1 (2026-12-27)
 
 - Cost per line for Python, JavaScript, TypeScript, Go and Rust.
 - `git cost-blame app.py`: the most expensive lines, with their commit and author.

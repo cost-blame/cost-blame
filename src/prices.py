@@ -1,5 +1,5 @@
 # --- Prices, written by prices/update.py ---
-PRICES_READ_ON = "2026-12-25"
+PRICES_READ_ON = "2026-12-27"
 # Dollars for a kilowatt-hour: the average US home, from eia.gov.
 ELECTRICITY_PRICE = 0.1864
 # Chip, cores, and watts at full load, from support.apple.com/103253 and /102027.
