@@ -243,6 +243,7 @@ a database or a sleep is listed too, apart from CPU time (not yet for JavaScript
 - **CPU, memory or dollars.** `--mem` shows memory (Python). Dollars are for the machine you chose, from official
   prices for about 1,300 machines. [How that is worked out](docs/guide.md#what-does-a-line-cost-in-dollars).
 - **Servers:** stop with Ctrl-C, or give it the requests: `git cost-blame --while "curl -s localhost:8000" uvicorn app:app`.
+  For Python, the report also says which of your functions, such as which route, the work was for.
 - **Not yet:** Windows, GPUs, and apps in Docker. [All limits](docs/guide.md#what-does-it-not-do-yet).
 
 The [guide](docs/guide.md) has every option, how it works, and how to update or remove it.

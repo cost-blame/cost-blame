@@ -36,6 +36,11 @@
  <small>Measured on a small FastAPI app. A million runs of its 30 requests on AWS m7i.large, CPU time only, an estimate.</small>
 </section>
 <section class="stacked" style="padding-top:0">
+ <h2>See which request is slow</h2>
+ <div class="way" style="max-width:820px"><div class="lines"><div><span style="--c:#ff8a00;--t:#000">69%</span><code>top()  @app.get("/top")</code></div></div></div>
+ <small>Which of your functions the server's work was for. Python only.</small>
+</section>
+<section class="stacked" style="padding-top:0">
  <h2>Start-up is counted apart</h2>
  <div class="two">
   <div class="way"><h3>Your requests</h3><span class="big">754 ms</span><div class="lines"><div><span style="--c:#ff8a00;--t:#000">90%</span><code>total += n % 7</code></div><div><span style="--c:#1f4f9b">4%</span><code>hashlib.sha256(body.encode())</code></div></div></div>

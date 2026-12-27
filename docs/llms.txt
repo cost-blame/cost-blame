@@ -7,4 +7,4 @@
 - [Install and use it as an agent](https://cost-blame.github.io/cost-blame/for-agents.md): start here
 - [README](https://raw.githubusercontent.com/cost-blame/cost-blame/main/README.md): what it does, plugins, and the check for pull requests
 - [Guide](https://raw.githubusercontent.com/cost-blame/cost-blame/main/docs/guide.md): every option, JSON output, accuracy, safety and limits
-- [Servers](https://cost-blame.github.io/cost-blame/servers.html): find the slow line in a running server with Ctrl-C or --while
+- [Servers](https://cost-blame.github.io/cost-blame/servers.html): find the slow line, and for Python the slow route, in a running server with Ctrl-C or --while
