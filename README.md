@@ -13,7 +13,7 @@
 **Which commit made this slow, and which line?** cost-blame runs your program at each of its last
 commits, measures every line, and shows you.
 
-![Replay: the cost of each line changes from commit to commit](docs/replay.gif)
+<p align="center"><img src="docs/full-file.png" alt="Heatmap of one file across four commits, in dollars" width="820"></p>
 
 ★ marks the most expensive line in each commit.
 
@@ -31,7 +31,7 @@ Set up cost-blame, which measures what each line of code costs to run (https://g
 curl -fsSL https://cost-blame.github.io/install.sh | sh
 ~/.local/bin/git-cost-blame setup --yes
 
-Ask me which machine my code runs on, and save my answer with: ~/.local/bin/git-cost-blame machine NAME
+Ask me whether I want memory measured too (Python only), and which machine my code runs on, and save my answer with: ~/.local/bin/git-cost-blame machine NAME
 
 Then use ~/.local/bin/git-cost-blame to find the most expensive line in this project. Pick a command that is safe to run a few times, and tell me which one. Show me the heatmap, what you find and how you would fix it, before you change anything. How to use it: https://cost-blame.github.io/cost-blame/for-agents.md
 ```
@@ -84,7 +84,7 @@ cost-blame: 383 ms of CPU time
 
 Each run also saves a heatmap page of your file and prints where it is.
 
-`--commits` draws the heatmap in your terminal, and as a web page with every line, dollars and the replay above.
+`--commits` draws the heatmap in your terminal, and as a web page with every line and dollars.
 
 ![The heatmap in the terminal: lines go down, commits go across](docs/terminal.png)
 
@@ -233,8 +233,6 @@ Time spent inside a library counts toward **your line that called it**.
 - **CPU, memory or dollars.** `--mem` shows memory (Python). Dollars are for the machine you chose, from official
   prices for about 1,300 machines. [How that is worked out](docs/guide.md#what-does-a-line-cost-in-dollars).
 - **Not yet:** Windows, GPUs, and programs that never end, such as servers. [All limits](docs/guide.md#what-does-it-not-do-yet).
-
-<p align="center"><img src="docs/full-file.png" alt="Heatmap of one file across four commits, in dollars" width="820"></p>
 
 The [guide](docs/guide.md) has every option, how it works, and how to update or remove it.
 

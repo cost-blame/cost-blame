@@ -283,6 +283,20 @@ class GitBurnTest(RepoTest):
             self.assertIn("range(2_000_000)", source.read())
         self.assertFalse([name for name in os.listdir(self.folder.name) if name.endswith(".html")])
 
+    def test_the_saved_heatmap_keeps_cpu_time_and_memory(self):
+        self.write("app.py", "rows = [str(n) for n in range(300_000)]\n")
+        self.burn("app.py")
+        result = self.burn("--mem", "app.py")
+        with open(result.stderr.split("Heatmap: ")[1].splitlines()[0], encoding="utf-8") as source:
+            data = json.loads(re.search(r"^const DATA = (.*);$", source.read(), re.M).group(1))
+        self.assertEqual(sorted(data["versions"][0]["total"]), ["cpu", "mem"])
+        # After an edit, the old memory numbers no longer belong to these lines.
+        self.write("app.py", "rows = [str(n) for n in range(200_000)]\n", commit=False)
+        result = self.burn("app.py")
+        with open(result.stderr.split("Heatmap: ")[1].splitlines()[0], encoding="utf-8") as source:
+            data = json.loads(re.search(r"^const DATA = (.*);$", source.read(), re.M).group(1))
+        self.assertEqual(list(data["versions"][0]["total"]), ["cpu"])
+
     def test_the_heatmap_in_the_terminal(self):
         slow = "for n in range(900_000): n * n\n"
         self.write("app.py", "a = 1\n" + slow)

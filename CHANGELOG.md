@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.1 (not released yet)
+## 0.1.2 (not released yet)
 
 - Cost per line for Python, JavaScript, TypeScript, Go and Rust.
 - `git cost-blame app.py`: the most expensive lines, with their commit and author.
@@ -8,6 +8,7 @@
 - It runs a commit again before naming it as the biggest rise.
 - The heatmap shows in the terminal, and as a web page.
 - Every run saves a heatmap page and says where it is, and agents are told to show it.
+- Agents ask whether you want memory as well as CPU time, and one heatmap holds both.
 - `git cost-blame compare`: says whether an edit really made the program cheaper.
 - Plugins for Claude, Codex and GitHub Copilot, and a Gemini extension, with a skill that measures first and proves the result.
 - It asks once which machine your code runs on, and uses it for every dollar figure.
@@ -15,7 +16,6 @@
 - A GitHub Action that says on a pull request whether the program got more expensive, and on which line.
 - `--json`: the result for scripts.
 - `git cost-blame mcp`: lets coding agents measure, compare and search the history.
-- Replay: plays the heatmap from commit to commit.
 - Memory per line, measured by memray, which cost-blame sets up by itself.
 - CPU, memory (Python) and dollar views, each with its own colors.
 - Dollars on about 1,300 machines from official prices: AWS, Azure, Google Cloud, serverless, Macs and

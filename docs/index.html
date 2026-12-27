@@ -110,7 +110,7 @@ footer{display:flex;flex-wrap:wrap;gap:8px 28px;padding-block:28px 48px;font-siz
 curl -fsSL https://cost-blame.github.io/install.sh | sh
 ~/.local/bin/git-cost-blame setup --yes
 
-Ask me which machine my code runs on, and save my answer with: ~/.local/bin/git-cost-blame machine NAME
+Ask me whether I want memory measured too (Python only), and which machine my code runs on, and save my answer with: ~/.local/bin/git-cost-blame machine NAME
 
 Then use ~/.local/bin/git-cost-blame to find the most expensive line in this project. Pick a command that is safe to run a few times, and tell me which one. Show me the heatmap, what you find and how you would fix it, before you change anything. How to use it: https://cost-blame.github.io/cost-blame/for-agents.md</pre></div>
   <small>Python · TypeScript · JavaScript · Go · Rust<br>macOS and Linux · MIT</small>
@@ -216,7 +216,7 @@ let playing=false,onScreen=true,timer=0;
 function setPlaying(on){
   playing=on;clearTimeout(timer);
   get("pause").textContent=on?"\u275a\u275a":"\u25b6";
-  get("pause").setAttribute("aria-label",on?"Pause the replay":"Play the replay");
+  get("pause").setAttribute("aria-label",on?"Pause the animation":"Play the animation");
   if(on)wait();
 }
 function wait(){

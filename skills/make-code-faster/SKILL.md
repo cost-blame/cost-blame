@@ -19,6 +19,9 @@ user to install it from https://github.com/cost-blame/cost-blame.
    `["python", "report.py"]`, `["go", "test", "-bench=.", "-benchtime=1000x", "."]` or
    `["cargo", "run"]`. If there is none, write a small benchmark script. The tools run the program
    for real and more than once, so never use a command that sends, deletes or charges anything.
+   For a Python program, first ask the user whether they want memory measured as well as CPU time.
+   It takes a second run. If they want both, call `measure` again with `memory` set to true: the
+   heatmap then shows both.
 2. Call `measure` with that command, and with `directory` set to the full path of the project. If the
    user asks when it became slow, call `commits` instead.
    Each result of `measure` and `commits` ends with the path of a heatmap page. Show it to the user

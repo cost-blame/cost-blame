@@ -27,6 +27,8 @@ Do not guess it for them.
 1. Find a command that does realistic work for a second or more. If there is none, write a small
    benchmark. cost-blame **really runs the program**, more than once: never pick one that sends, deletes
    or charges anything, and tell the user which command you picked.
+   For a Python program, ask the user whether they want **memory** as well as CPU time. For both, also
+   run `git-cost-blame --mem python app.py`: the same heatmap then shows both.
 2. `git-cost-blame python app.py` lists the lines that cost the most. Improve the first one. Leave lines
    under 5% alone.
    Every run also saves a heatmap page and prints its path (`page` in JSON). **Show it to the user**

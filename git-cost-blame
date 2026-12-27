@@ -50,7 +50,7 @@ import warnings
 import zipfile
 from collections import defaultdict
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 MCP_SERVER_INFO = {"name": "cost-blame", "version": VERSION}
 GITHUB_REPO = "cost-blame/cost-blame"
 SAMPLE_SECONDS = 0.005
@@ -2652,6 +2652,17 @@ def save_run_page(folder, root, kind, version, total, files, script_path, option
         column = new_version(version, code)
         column["lines"][kind] = files[path]["lines"]
         column["total"][kind] = total
+        # Keeps the other kind on the page, if it was measured on this very code.
+        other = "cpu" if kind == "mem" else "mem"
+        other_path = os.path.join(folder, f"{other}.json")
+        if os.path.isfile(other_path):
+            with open(other_path) as source:
+                earlier = json.load(source)
+            shared = [name for name in files if name in earlier["files"]]
+            is_same_code = all(earlier["files"][name]["hash"] == files[name]["hash"] for name in shared)
+            if path in shared and is_same_code:
+                column["lines"][other] = earlier["files"][path]["lines"]
+                column["total"][other] = earlier["total"]
         data = map_data(root, path, [column], options, choose_machine(root, options))
         page = os.path.join(folder, "run.html")
         write_map(data, page)
@@ -4188,6 +4199,8 @@ MCP_INSTRUCTIONS = """\
 Use when code is slow or expensive to run: finds the slow line, and proves that a fix made it faster.
 1. measure, with a command that does realistic work for about a second or more. If nothing suitable
    exists, write a small benchmark script and measure that.
+   For Python, first ask the user whether they want memory measured too. If so, measure again with
+   memory set to true.
 2. Improve the most expensive line first. Costs include the library code that a line calls. A line
    under 5% is rarely worth touching.
 3. compare, before telling the user that something got faster. Report its verdict as it is, also
@@ -4227,7 +4240,9 @@ MCP_TOOLS = [
          "properties": {
              "command": COMMAND_SCHEMA, "directory": DIRECTORY_SCHEMA,
              "memory": {"type": "boolean", "default": False,
-                        "description": "Measure memory instead. Python only, and slower."},
+                        "description": "Measure memory instead. Python only, and slower. For a Python "
+                                       "program, first ask the user whether they want memory as well "
+                                       "as CPU time. For both, measure twice: the heatmap keeps both."},
              "machine": {"type": "string",
                          "description": "Also estimate dollars on this machine, from official "
                                         "prices. Such as m7i.large, d2s_v5, n2-standard-2, "
@@ -4660,41 +4675,15 @@ tfoot td.code{font:600 12px system-ui,sans-serif;text-align:left}
 .legend span{display:inline-flex;align-items:center;gap:6px}
 .ramp{width:90px;height:12px;border-radius:3px}
 [hidden]{display:none!important}
-#replay{border:1px solid var(--line);border-radius:8px;background:var(--surface)}
-#player{position:sticky;top:0;z-index:3;padding:10px 0;background:var(--page)}
-/* Text here is cut off instead of wrapping, so that the page does not jump between commits. */
-#player p{display:flex;gap:10px;align-items:baseline;margin-bottom:8px;white-space:nowrap;font-variant-numeric:tabular-nums}
-#player strong{color:var(--ink);font-size:17px}
-#shownName,#shownDetails{overflow:hidden;text-overflow:ellipsis}
-#shownDetails{flex:1 9 auto}
-.track{display:flex;gap:10px;align-items:center}
-#play{min-width:92px;border:1px solid var(--line);border-radius:8px;background:var(--surface)}
-.timeline{position:relative;flex:1;min-width:0;height:44px;border-radius:4px}
-.timeline:focus-within{outline:2px solid var(--ink);outline-offset:3px}
-#totals{display:flex;height:100%;align-items:flex-end}
-#totals i{flex:1;min-width:0;border-right:2px solid var(--page);border-radius:3px 3px 0 0;background:#4a4a4a}
-#totals i.shown{background:var(--ink)}
-/* The thumb is as wide as one commit, so clicking a commit's bar always picks that commit. */
-#position{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer;appearance:none;-webkit-appearance:none}
-#position::-webkit-slider-thumb{-webkit-appearance:none;width:var(--commit-width);height:44px}
-#position::-moz-range-thumb{width:var(--commit-width);height:44px;border:0}
-table.replay{width:100%}
-.replay .code{width:100%;max-width:0}
-.replay td{transition:opacity var(--move) ease}
-.replay td.cell{transition:background-color var(--move) ease,box-shadow var(--move) ease}
-.replay tr.missing td.number,.replay tr.missing td.code{color:#6e6e6e}
 #tip{position:fixed;z-index:4;max-width:280px;padding:9px 11px;border-radius:8px;background:var(--ink);color:var(--page);font-size:13px;pointer-events:none}
-@media (max-width:599px){.code{max-width:140px}td.code{font-size:11px}td.cell{min-width:66px}td{padding:0 4px}.replay .change{display:none}
- .indent{font-size:.4em}
- #player p{flex-wrap:wrap;gap:0 10px}#shownName{flex:0 0 100%}#shownDetails{flex:1 1 0}}
-@media (prefers-reduced-motion:reduce){.replay td,.replay td.cell{transition:none}}
+@media (max-width:599px){.code{max-width:140px}td.code{font-size:11px}td.cell{min-width:66px}td{padding:0 4px}
+ .indent{font-size:.4em}}
 </style>
 <main>
 <h1 id="title"></h1><p id="summary"></p>
 <div class="controls">
  <div class="modes"><button data-mode="cpu">CPU</button><button data-mode="mem">Memory</button><button data-mode="dollars">Dollars</button></div>
  <label><input id="hot" type="checkbox"> Big lines only</label>
- <button id="replay"></button>
  <button id="jump">Go to ★</button>
 </div>
 <div id="prices" hidden>
@@ -4703,10 +4692,6 @@ table.replay{width:100%}
  <label id="ownBox">$<input id="own" type="number" min="0" step="any" inputmode="decimal"> an hour for one CPU</label>
  <label id="runsBox">× <input id="runs" type="number" min="1" inputmode="numeric"> runs</label>
  <label id="billBox">Monthly bill for <span id="billVersion"></span> $<input id="bill" type="number" min="0" inputmode="decimal"></label>
-</div>
-<div id="player" hidden>
- <p><strong id="shownName"></strong><span id="shownDetails"></span><span><strong id="shownTotal"></strong> <span id="shownChange"></span></span></p>
- <div class="track"><button id="play"></button><div class="timeline"><div id="totals"></div><input id="position" type="range" min="0" step="1" aria-label="Commit shown"></div></div>
 </div>
 <div class="scroll"><table id="table"></table></div>
 <div class="legend"><span>Low <i class="ramp" id="ramp"></i> High</span><span>★ Most expensive</span><span>– Too quick to be caught</span><span>Striped: not in that commit</span><span id="changeKey"></span></div>
@@ -4783,13 +4768,6 @@ function priceNote() {
 }
 const period = () => mode === "dollars" && byId("provider").value === BILL ? " a month" : "";
 
-let replaying = false;     // the replay is open
-let playing = false;       // and moving by itself
-let shownVersion = 0;      // the commit the replay is showing
-let replayVersions = [];   // the commits measured in this mode
-let showVersion = null;    // updates the replay to shownVersion
-let nextStep = null;       // timer
-
 function format(value) {
   if (mode === "dollars") {
     if (value > 0 && value < 0.000001) return "<$0.000001";
@@ -4843,10 +4821,6 @@ function drawTable() {
   byId("machineBox").hidden = provider === BILL || provider === OWN;
   const table = byId("table");
   table.replaceChildren();
-  table.className = "";
-  byId("player").hidden = true;
-  byId("replay").hidden = true;
-  replayVersions = [];
   byId("summary").textContent = "";
   byId("note").textContent = "";
   if (rate === null) { add(add(table, "tr"), "td", "code message", whatIsMissing()); return; }
@@ -4877,13 +4851,6 @@ function drawTable() {
   byId("note").textContent = mode === "dollars"
     ? priceNote()
     : mode === "mem" ? "Peak memory held by each line" : "CPU time for one run";
-
-  replayVersions = versions.map((_, at) => at).filter((at) => totals[at] !== null);
-  byId("replay").hidden = replayVersions.length < 2;
-  if (replaying && replayVersions.length > 1) {
-    drawReplay(table, {costs, totals, heaviest, isHot, colorOf});
-    return;
-  }
 
   const head = add(add(table, "thead"), "tr");
   add(head, "th", "number", "");
@@ -4949,118 +4916,6 @@ function drawTable() {
   }
 }
 
-// One column of heat that changes from commit to commit. Only the colors
-// change gradually. Numbers switch at once, so every number shown was measured.
-function drawReplay(table, {costs, totals, heaviest, isHot, colorOf}) {
-  table.className = "replay";
-  byId("player").hidden = false;
-  if (!replayVersions.includes(shownVersion)) shownVersion = replayVersions[0];
-
-  const head = add(add(table, "thead"), "tr");
-  add(head, "th", "number", "");
-  add(head, "th", "code", "Line of code");
-  add(head, "th", "", "Cost");
-  add(add(head, "th", "change", "Change"), "small", "", "from the one before");
-  const body = add(table, "tbody");
-  const lines = [];
-  DATA.rows.forEach((row, rowIndex) => {
-    if (byId("hot").checked && !isHot(costs[rowIndex])) return;
-    const tr = add(body, "tr");
-    add(tr, "td", "number", row.number ?? "–");
-    addCode(tr, row.code);
-    const cell = add(tr, "td", "cell");
-    const changeCell = add(tr, "td", "cell change");
-    lines.push({row, tr, cell, changeCell, costs: costs[rowIndex]});
-  });
-
-  const highestTotal = Math.max(1e-9, ...replayVersions.map((at) => totals[at]));
-  byId("totals").replaceChildren();
-  const totalBars = replayVersions.map((at) => {
-    const bar = add(byId("totals"), "i");
-    bar.style.height = Math.max(6, totals[at] / highestTotal * 100) + "%";
-    return bar;
-  });
-  byId("position").max = replayVersions.length - 1;
-  byId("position").style.setProperty("--commit-width", 100 / replayVersions.length + "%");
-  table.style.setProperty("--move", Math.round(stepLength() * 0.45) + "ms");
-
-  showVersion = () => {
-    const at = shownVersion, position = replayVersions.indexOf(at);
-    const before = position > 0 ? replayVersions[position - 1] : null;
-    const version = versions[at];
-    tip.hidden = true;
-    byId("shownName").textContent = version.subject;
-    byId("shownDetails").textContent = [`${position + 1} of ${replayVersions.length}`, version.author, version.label].filter(Boolean).join(" · ");
-    byId("shownTotal").textContent = format(totals[at]) + period();
-    const totalChange = before === null ? 0 : totals[at] - totals[before];
-    byId("shownChange").textContent = totalChange === 0 ? "" : (totalChange > 0 ? "▲ " : "▼ ") + format(Math.abs(totalChange));
-    byId("shownChange").style.color = totalChange > 0 ? "#ff7b7b" : "#6aa9f5";
-    totalBars.forEach((bar, index) => bar.classList.toggle("shown", index === position));
-    byId("position").value = position;
-    byId("position").setAttribute("aria-valuetext", `${version.subject}, ${byId("shownTotal").textContent}`);
-
-    const threshold = before === null ? Infinity : 0.05 * Math.max(totals[at], totals[before]);
-    lines.forEach(({row, tr, cell, changeCell, costs: lineCosts}) => {
-      const cost = lineCosts[at];
-      const isMissing = cost === null;
-      const isHeaviest = !isMissing && cost > 0 && cost === heaviest[at];
-      tr.classList.toggle("missing", isMissing);
-      cell.classList.toggle("absent", isMissing);
-      cell.classList.toggle("heaviest", isHeaviest);
-      if (isMissing) {
-        cell.textContent = "";
-        cell.style.background = "";
-        cell.removeAttribute("data-tip");
-        cell.removeAttribute("tabindex");
-      } else {
-        cell.textContent = (isHeaviest ? "★ " : "") + (cost > 0 ? format(cost) : notCaught(row.code));
-        paint(cell, colorOf(cost));
-        const percent = Math.round(cost / (totals[at] || 1) * 100);
-        cell.dataset.tip = `${format(cost)}, ${percent}% of ${nameOf(version)}. Line by ${row.owner}.`;
-        cell.tabIndex = 0;
-      }
-
-      const change = before === null ? 0 : (cost ?? 0) - (lineCosts[before] ?? 0);
-      const isBigChange = change !== 0 && Math.abs(change) >= threshold;
-      changeCell.textContent = isBigChange ? (change > 0 ? "▲ " : "▼ ") + format(Math.abs(change)) : "";
-      if (isBigChange) paint(changeCell, change > 0 ? "#dc3c3d" : "#257de0");
-      else changeCell.style.background = "";
-    });
-  };
-  showVersion();
-}
-function stepLength() {
-  // A long history plays faster, so that it still ends within about 20 seconds.
-  return Math.max(200, Math.min(1500, 20000 / replayVersions.length));
-}
-function setPlaying(value) {
-  playing = value;
-  clearTimeout(nextStep);
-  byId("play").textContent = playing ? "❚❚ Pause" : "▶ Play";
-  if (playing) nextStep = setTimeout(playNext, stepLength());
-}
-function playNext() {
-  const position = replayVersions.indexOf(shownVersion);
-  const lastPosition = replayVersions.length - 1;
-  if (byId("player").hidden || position >= lastPosition) { setPlaying(false); return; }
-  shownVersion = replayVersions[position + 1];
-  showVersion();
-  setPlaying(position + 1 < lastPosition);
-}
-function startFromFirst() {
-  shownVersion = replayVersions[0];
-  showVersion();
-  setPlaying(true);
-}
-function setReplaying(value) {
-  replaying = value;
-  byId("replay").textContent = replaying ? "Back to heatmap" : "▶ Replay";
-  setPlaying(false);
-  draw();
-  const scroller = document.querySelector(".scroll");
-  scroller.scrollLeft = replaying ? 0 : 1e6; // newest commit first on small screens
-  if (replaying) startFromFirst();
-}
 const tip = byId("tip");
 function showTip(event) {
   const cell = event.target.closest?.("[data-tip]");
@@ -5087,19 +4942,8 @@ byId("jump").addEventListener("click", () => {
   star.scrollIntoView({block: "center", inline: "nearest"});
   star.focus({preventScroll: true});
 });
-byId("replay").addEventListener("click", () => setReplaying(!replaying));
-byId("play").addEventListener("click", () => {
-  const isAtEnd = shownVersion === replayVersions[replayVersions.length - 1];
-  if (playing) setPlaying(false);
-  else if (isAtEnd) startFromFirst();
-  else setPlaying(true);
-});
-byId("position").addEventListener("input", () => {
-  setPlaying(false);
-  shownVersion = replayVersions[Number(byId("position").value)];
-  showVersion();
-});
-setReplaying(false);
+draw();
+document.querySelector(".scroll").scrollLeft = 1e6; // newest commit first on small screens
 </script>
 </html>
 '''
