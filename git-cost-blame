@@ -873,10 +873,11 @@ class ThreadSampler:
 
     def _on_call(self, frame, event, argument):
         """Runs in the other threads, at every call. Does next to nothing unless timing is on."""
-        if threading.current_thread() is self.watcher:
+        ident = threading.get_ident()
+        # By number: asking threading which thread this is, while one is ending, makes it up anew.
+        if ident == self.watcher.ident:
             sys.settrace(None)
             return None
-        ident = threading.get_ident()
         state = self.states.get(ident)
         if state is None or not hasattr(self.this_thread, "is_known"):
             self.this_thread.is_known = True
