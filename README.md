@@ -71,8 +71,7 @@ git cost-blame compare app.py
 The first time, cost-blame asks which machine your code runs on. Every result then shows what it costs
 there. Change it with `git cost-blame machine`, or choose `none` to see CPU time only.
 
-Rather use a Python installer in step 1? `uv tool install git+https://github.com/cost-blame/cost-blame`, or
-`pipx install` with the same address.
+Rather use a Python installer in step 1? `uv tool install cost-blame` or `pipx install cost-blame`.
 
 ```console
 $ git cost-blame shop.py
@@ -175,6 +174,8 @@ gemini extensions install https://github.com/cost-blame/cost-blame
 { "mcpServers": { "cost-blame": { "command": "git-cost-blame", "args": ["mcp"] } } }
 ```
 
+If you have [uv](https://docs.astral.sh/uv/), you can skip step 1: use `"command": "uvx", "args": ["cost-blame", "mcp"]`.
+
 **3.** Only if the app cannot find it: run this, and put what it prints in place of `git-cost-blame` above.
 
 ```sh
@@ -204,7 +205,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: cost-blame/cost-blame@main
+      - uses: cost-blame/cost-blame@v0.2.1
         with:
           run: python bench.py   # what to measure
           # runs-a-month: 5000000   # with machine: what the change costs a month
