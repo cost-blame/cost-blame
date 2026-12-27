@@ -128,6 +128,24 @@ def fit(text, width, side="left"):
     return filling + text if side == "right" else text + filling
 
 
+def mark_change(text, went_up, colors, use_color):
+    """Colors text for more expensive or cheaper: the top of that kind's ramp, or near the bottom."""
+    if not use_color:
+        return text
+    position = len(RAMPS[colors]) - 1 if went_up else CHEAPER_STEP
+    return f"\033[{color_code(colors, position, is_background=False)}m{text}\033[0m"
+
+
+def color_code(colors, position, is_background):
+    """The terminal code for one step of a ramp. Not every terminal knows more than 256 colors."""
+    layer = 48 if is_background else 38
+    if os.environ.get("COLORTERM") in ("truecolor", "24bit"):
+        color = RAMPS[colors][position]
+        red, green, blue = (int(color[start:start + 2], 16) for start in (1, 3, 5))
+        return f"{layer};2;{red};{green};{blue}"
+    return f"{layer};5;{RAMPS_256[colors][position]}"
+
+
 def dim(text, use_color):
     return f"\033[2m{text}\033[0m" if use_color else text
 
@@ -143,10 +161,7 @@ def paint(text, share_of_highest, colors, use_color):
     red, green, blue = (int(color[start:start + 2], 16) for start in (1, 3, 5))
     is_light = 0.3 * red + 0.59 * green + 0.11 * blue > 120
     ink = "30" if is_light else "97"
-    if os.environ.get("COLORTERM") in ("truecolor", "24bit"):
-        background = f"48;2;{red};{green};{blue}"
-    else:
-        background = f"48;5;{RAMPS_256[colors][position]}"
+    background = color_code(colors, position, is_background=True)
     return f"\033[{ink};{background}m{text}\033[0m"
 
 

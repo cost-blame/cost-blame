@@ -1,12 +1,13 @@
 # Changelog
 
-## 0.2.0 (not released yet)
+## 0.2.1 (not released yet)
 
 - Cost per line for Python, JavaScript, TypeScript, Go and Rust.
 - `git cost-blame app.py`: the most expensive lines, with their commit and author.
 - `git cost-blame --commits 5`: measures past commits (3 if you give no number) and draws a heatmap of lines and commits.
 - It runs a commit again before naming it as the biggest rise.
 - The heatmap shows in the terminal, and as a web page.
+- CPU, memory and dollars keep their own colors everywhere, including for what went up or down and in `compare`.
 - The heatmap page lists the most expensive lines of the whole project, and shows any of those files.
 - **Save picture** on the page makes an image of the most expensive line.
 - `git cost-blame pytest` and `npm test` work as typed.

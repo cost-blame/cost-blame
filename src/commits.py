@@ -58,6 +58,7 @@ def command_commits(arguments):
     biggest_rise = None
     session = os.path.realpath(tempfile.mkdtemp(prefix="cost-blame-"))
     lacks_script = False
+    use_color = wants_color(sys.stdout)
     try:
         for position, (commit, subject) in enumerate(commits, start=1):
             print(f"[{position:>{len(str(len(commits)))}}/{len(commits)}] {commit[:7]} "
@@ -121,7 +122,11 @@ def command_commits(arguments):
         print(f"\nDrawing {file_to_draw}, the most expensive file. Use --file to pick another.")
     print_map(data)
     if biggest_rise:
-        print("\n" + biggest_rise)
+        heading, separator, details = biggest_rise.partition(":")
+        if is_real:
+            colors = "dollars" if price else "cpu"
+            heading = mark_change(heading, True, colors, use_color)
+        print("\n" + heading + separator + details)
     print(f"\nWeb page with {len(measured)} commit(s): {output_path}")
     if options.mem and options.note:
         print("\n" + options.note)

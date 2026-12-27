@@ -50,7 +50,7 @@ import warnings
 import zipfile
 from collections import defaultdict
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 MCP_SERVER_INFO = {"name": "cost-blame", "version": VERSION}
 GITHUB_REPO = "cost-blame/cost-blame"
 SAMPLE_SECONDS = 0.005
@@ -114,6 +114,7 @@ RAMPS = {  # low to high, the same in the terminal and on the page
 MOST_LINES_SHOWN_WHOLE = 40  # in the terminal; longer files show only their big nodes
 MOST_BIG_NODES = 15
 # Close to those, from the 256 colors that every terminal has. No two in a row of 13 are alike.
+CHEAPER_STEP = 4  # the step of a ramp that marks a cost that went down
 RAMPS_256 = {
     "cpu": [17, 18, 19, 25, 32, 67, 103, 138, 137, 173, 172, 209, 208],
     "mem": [53, 54, 55, 91, 127, 133, 168, 167, 173, 209, 215, 221, 226],
@@ -3394,7 +3395,8 @@ def add_other_files(data, root, paths, versions_of, options, machine):
 def write_map(data, output_path):
     embedded = json.dumps(data).replace("<", "\\u003c")
     with open(output_path, "w", encoding="utf-8") as output:
-        output.write(MAP_PAGE.replace("__RAMPS__", json.dumps(RAMPS)).replace("__DATA__", embedded))
+        output.write(MAP_PAGE.replace("__RAMPS__", json.dumps(RAMPS)).replace("__CHEAPER_STEP__", str(CHEAPER_STEP))
+                     .replace("__DATA__", embedded))
 
 
 def print_map(data):
@@ -3536,6 +3538,24 @@ def fit(text, width, side="left"):
     return filling + text if side == "right" else text + filling
 
 
+def mark_change(text, went_up, colors, use_color):
+    """Colors text for more expensive or cheaper: the top of that kind's ramp, or near the bottom."""
+    if not use_color:
+        return text
+    position = len(RAMPS[colors]) - 1 if went_up else CHEAPER_STEP
+    return f"\033[{color_code(colors, position, is_background=False)}m{text}\033[0m"
+
+
+def color_code(colors, position, is_background):
+    """The terminal code for one step of a ramp. Not every terminal knows more than 256 colors."""
+    layer = 48 if is_background else 38
+    if os.environ.get("COLORTERM") in ("truecolor", "24bit"):
+        color = RAMPS[colors][position]
+        red, green, blue = (int(color[start:start + 2], 16) for start in (1, 3, 5))
+        return f"{layer};2;{red};{green};{blue}"
+    return f"{layer};5;{RAMPS_256[colors][position]}"
+
+
 def dim(text, use_color):
     return f"\033[2m{text}\033[0m" if use_color else text
 
@@ -3551,10 +3571,7 @@ def paint(text, share_of_highest, colors, use_color):
     red, green, blue = (int(color[start:start + 2], 16) for start in (1, 3, 5))
     is_light = 0.3 * red + 0.59 * green + 0.11 * blue > 120
     ink = "30" if is_light else "97"
-    if os.environ.get("COLORTERM") in ("truecolor", "24bit"):
-        background = f"48;2;{red};{green};{blue}"
-    else:
-        background = f"48;5;{RAMPS_256[colors][position]}"
+    background = color_code(colors, position, is_background=True)
     return f"\033[{ink};{background}m{text}\033[0m"
 
 
@@ -3618,6 +3635,7 @@ def command_commits(arguments):
     biggest_rise = None
     session = os.path.realpath(tempfile.mkdtemp(prefix="cost-blame-"))
     lacks_script = False
+    use_color = wants_color(sys.stdout)
     try:
         for position, (commit, subject) in enumerate(commits, start=1):
             print(f"[{position:>{len(str(len(commits)))}}/{len(commits)}] {commit[:7]} "
@@ -3681,7 +3699,11 @@ def command_commits(arguments):
         print(f"\nDrawing {file_to_draw}, the most expensive file. Use --file to pick another.")
     print_map(data)
     if biggest_rise:
-        print("\n" + biggest_rise)
+        heading, separator, details = biggest_rise.partition(":")
+        if is_real:
+            colors = "dollars" if price else "cpu"
+            heading = mark_change(heading, True, colors, use_color)
+        print("\n" + heading + separator + details)
     print(f"\nWeb page with {len(measured)} commit(s): {output_path}")
     if options.mem and options.note:
         print("\n" + options.note)
@@ -4204,7 +4226,14 @@ def command_compare(arguments):
         remove_worktree(root, worktree, folder)
         remove_folder(session)
 
-    print("\n" + comparison_verdict(results["before"], results["now"]))
+    use_color = wants_color(sys.stdout)
+    verdict = comparison_verdict(results["before"], results["now"])
+    verdict_word, rest = verdict.split(":", 1)
+    if compare_runs(results["before"], results["now"]) != "no clear difference":
+        went_up = compare_runs(results["before"], results["now"]) == "more expensive"
+        colors = "dollars" if machine else "cpu"  # the same as the lines below
+        verdict_word = mark_change(verdict_word, went_up, colors, use_color)
+    print(f"\n{verdict_word}:{rest}")
     if machine:
         rate = dollars_per_cpu_second(machine) * machine["runs"]
         for name in results:
@@ -4226,9 +4255,9 @@ def command_compare(arguments):
         same_output = False
         print("WARNING: they print different things. Check that the change is still correct.")
     print(f"\nBefore, in {commit[:7]}:")
-    print("\n".join(line_report(middle_run(results["before"]), LINES_AFTER_COMPARE)))
+    print("\n".join(line_report(middle_run(results["before"]), LINES_AFTER_COMPARE, use_color)))
     print("\nNow:")
-    print("\n".join(line_report(middle_run(results["now"]), LINES_AFTER_COMPARE)))
+    print("\n".join(line_report(middle_run(results["now"]), LINES_AFTER_COMPARE, use_color)))
     if options.json:
         before, now = middle_run(results["before"]), middle_run(results["now"])
         print(json.dumps({
@@ -4896,6 +4925,7 @@ tr.picked td.code,tr.picked td.number{background:#2c2c2c;color:var(--ink)}
 <script>
 const DATA = __DATA__;
 const RAMPS = __RAMPS__; // a different one for CPU, memory and dollars
+const CHEAPER_STEP = __CHEAPER_STEP__;
 const ELSEWHERE = "Time outside the lines of this file";
 const byId = (id) => document.getElementById(id);
 const files = [DATA, ...(DATA.otherFiles ?? [])];
@@ -5085,7 +5115,7 @@ function drawTable() {
       if (compared && Math.abs(change) >= threshold) {
         cell.textContent = (change > 0 ? "▲ " : "▼ ") + format(Math.abs(change));
         const strength = 0.25 + 0.75 * Math.abs(change) / biggestChange;
-        paint(cell, mix("#383838", change > 0 ? "#dc3c3d" : "#257de0", strength));
+        paint(cell, mix("#383838", change > 0 ? ramp[ramp.length - 1] : ramp[CHEAPER_STEP], strength));
       }
     }
   });

@@ -86,7 +86,14 @@ def command_compare(arguments):
         remove_worktree(root, worktree, folder)
         remove_folder(session)
 
-    print("\n" + comparison_verdict(results["before"], results["now"]))
+    use_color = wants_color(sys.stdout)
+    verdict = comparison_verdict(results["before"], results["now"])
+    verdict_word, rest = verdict.split(":", 1)
+    if compare_runs(results["before"], results["now"]) != "no clear difference":
+        went_up = compare_runs(results["before"], results["now"]) == "more expensive"
+        colors = "dollars" if machine else "cpu"  # the same as the lines below
+        verdict_word = mark_change(verdict_word, went_up, colors, use_color)
+    print(f"\n{verdict_word}:{rest}")
     if machine:
         rate = dollars_per_cpu_second(machine) * machine["runs"]
         for name in results:
@@ -108,9 +115,9 @@ def command_compare(arguments):
         same_output = False
         print("WARNING: they print different things. Check that the change is still correct.")
     print(f"\nBefore, in {commit[:7]}:")
-    print("\n".join(line_report(middle_run(results["before"]), LINES_AFTER_COMPARE)))
+    print("\n".join(line_report(middle_run(results["before"]), LINES_AFTER_COMPARE, use_color)))
     print("\nNow:")
-    print("\n".join(line_report(middle_run(results["now"]), LINES_AFTER_COMPARE)))
+    print("\n".join(line_report(middle_run(results["now"]), LINES_AFTER_COMPARE, use_color)))
     if options.json:
         before, now = middle_run(results["before"]), middle_run(results["now"])
         print(json.dumps({

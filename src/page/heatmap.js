@@ -1,5 +1,6 @@
 const DATA = __DATA__;
 const RAMPS = __RAMPS__; // a different one for CPU, memory and dollars
+const CHEAPER_STEP = __CHEAPER_STEP__;
 const ELSEWHERE = "Time outside the lines of this file";
 const byId = (id) => document.getElementById(id);
 const files = [DATA, ...(DATA.otherFiles ?? [])];
@@ -189,7 +190,7 @@ function drawTable() {
       if (compared && Math.abs(change) >= threshold) {
         cell.textContent = (change > 0 ? "▲ " : "▼ ") + format(Math.abs(change));
         const strength = 0.25 + 0.75 * Math.abs(change) / biggestChange;
-        paint(cell, mix("#383838", change > 0 ? "#dc3c3d" : "#257de0", strength));
+        paint(cell, mix("#383838", change > 0 ? ramp[ramp.length - 1] : ramp[CHEAPER_STEP], strength));
       }
     }
   });

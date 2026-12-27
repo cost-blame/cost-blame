@@ -3,13 +3,13 @@
   "name": "io.github.cost-blame/cost-blame",
   "title": "cost-blame",
   "description": "Finds the lines of code that cost the most to run, and proves whether an edit helped",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "repository": { "url": "https://github.com/cost-blame/cost-blame", "source": "github" },
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "cost-blame",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "runtimeHint": "uvx",
       "transport": { "type": "stdio" },
       "packageArguments": [{ "type": "positional", "value": "mcp" }]

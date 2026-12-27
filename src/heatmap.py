@@ -130,7 +130,8 @@ def add_other_files(data, root, paths, versions_of, options, machine):
 def write_map(data, output_path):
     embedded = json.dumps(data).replace("<", "\\u003c")
     with open(output_path, "w", encoding="utf-8") as output:
-        output.write(MAP_PAGE.replace("__RAMPS__", json.dumps(RAMPS)).replace("__DATA__", embedded))
+        output.write(MAP_PAGE.replace("__RAMPS__", json.dumps(RAMPS)).replace("__CHEAPER_STEP__", str(CHEAPER_STEP))
+                     .replace("__DATA__", embedded))
 
 
 def print_map(data):

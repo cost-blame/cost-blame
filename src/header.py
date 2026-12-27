@@ -50,7 +50,7 @@ import warnings
 import zipfile
 from collections import defaultdict
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 MCP_SERVER_INFO = {"name": "cost-blame", "version": VERSION}
 GITHUB_REPO = "cost-blame/cost-blame"
 SAMPLE_SECONDS = 0.005
@@ -114,6 +114,7 @@ RAMPS = {  # low to high, the same in the terminal and on the page
 MOST_LINES_SHOWN_WHOLE = 40  # in the terminal; longer files show only their big nodes
 MOST_BIG_NODES = 15
 # Close to those, from the 256 colors that every terminal has. No two in a row of 13 are alike.
+CHEAPER_STEP = 4  # the step of a ramp that marks a cost that went down
 RAMPS_256 = {
     "cpu": [17, 18, 19, 25, 32, 67, 103, 138, 137, 173, 172, 209, 208],
     "mem": [53, 54, 55, 91, 127, 133, 168, 167, 173, 209, 215, 221, 226],
