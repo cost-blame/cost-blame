@@ -273,6 +273,16 @@ class GitBurnTest(RepoTest):
         self.assertIn("between 1 and", self.burn("--commits", "0", "--yes", "app.py").stderr)
         self.assertIn("required", self.burn("--commits", "5").stderr)
 
+    def test_a_plain_run_saves_a_heatmap_and_says_where(self):
+        self.write("app.py", "total = sum(n * n for n in range(2_000_000))\n")
+        result = self.burn("app.py")
+        self.assertIn("Heatmap: ", result.stderr)
+        page = result.stderr.split("Heatmap: ")[1].splitlines()[0]
+        self.assertTrue(page.endswith(os.path.join(".git", "cost-blame", "run.html")), page)
+        with open(page, encoding="utf-8") as source:
+            self.assertIn("range(2_000_000)", source.read())
+        self.assertFalse([name for name in os.listdir(self.folder.name) if name.endswith(".html")])
+
     def test_the_heatmap_in_the_terminal(self):
         slow = "for n in range(900_000): n * n\n"
         self.write("app.py", "a = 1\n" + slow)

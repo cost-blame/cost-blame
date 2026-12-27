@@ -33,7 +33,7 @@ curl -fsSL https://cost-blame.github.io/install.sh | sh
 
 Ask me which machine my code runs on, and save my answer with: ~/.local/bin/git-cost-blame machine NAME
 
-Then use ~/.local/bin/git-cost-blame to find the most expensive line in this project. Pick a command that is safe to run a few times, and tell me which one. Show me what you find and how you would fix it, before you change anything. How to use it: https://cost-blame.github.io/cost-blame/for-agents.md
+Then use ~/.local/bin/git-cost-blame to find the most expensive line in this project. Pick a command that is safe to run a few times, and tell me which one. Show me the heatmap, what you find and how you would fix it, before you change anything. How to use it: https://cost-blame.github.io/cost-blame/for-agents.md
 ```
 
 **2.** Answer when it asks which machine your code runs on.
@@ -81,6 +81,8 @@ cost-blame: 383 ms of CPU time
    56 ms  15%  469dac4 Chloe  shop.py:21  signatures.append(hashlib.sha256(body.encode()).hexdigest())
    20 ms   5%  56bfb46 Ana    shop.py:6   return [{"id": n, "user": n % 4000, "total": n % 97} for n in range(150000)]
 ```
+
+Each run also saves a heatmap page of your file and prints where it is.
 
 `--commits` draws the heatmap in your terminal, and as a web page with every line, dollars and the replay above.
 

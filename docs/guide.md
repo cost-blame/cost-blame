@@ -161,6 +161,7 @@ git cost-blame compare --json --yes app.py | jq .verdict
 - **Measuring** gives `unit` (`seconds` or `bytes`), `total`, `elsewhere`, and `lines`, costliest first,
   each with `path`, `line`, `cost`, `share`, `code`, `commit` and `author`. The last two are `null` for a
   line that is not committed.
+  `page` is a heatmap of this run, in the git folder, under `cost-blame/run.html`.
 - **`compare`** gives `verdict` (`cheaper`, `more expensive` or `no clear difference`), `change` (-0.8 is
   80% less), `same_output` (`null` if it differs from run to run), `before` and `now`.
 - **`--commits`** gives `commits`, `biggest_rise` (`null` if there is none) and `page`, the heatmap.

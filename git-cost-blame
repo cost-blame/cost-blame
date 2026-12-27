@@ -50,7 +50,7 @@ import warnings
 import zipfile
 from collections import defaultdict
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 MCP_SERVER_INFO = {"name": "cost-blame", "version": VERSION}
 GITHUB_REPO = "cost-blame/cost-blame"
 SAMPLE_SECONDS = 0.005
@@ -1147,6 +1147,8 @@ def result_for_json(result, limit=MOST_LINES_REPORTED):
         answer["dollars_note"] = result["price_note"]
     if "note" in result:
         answer["note"] = result["note"]
+    if "page" in result:
+        answer["page"] = result["page"]
     return answer
 
 
@@ -2624,12 +2626,38 @@ def save_profile(meter, root, destination, history_path, kind, version, script_p
         result["note"] = meter.note
     if not options.copy_of:
         add_owners(root, result["lines"][:LINES_AFTER_RUN])
+        page = save_run_page(os.path.dirname(destination), root, kind, version, meter.total, files,
+                             script_path, options)
+        if page:
+            result["page"] = page
     if options.scratch:
         # Tells --commits that this very run was measured, and not some earlier one.
         write_json(os.path.join(options.scratch, RESULT_FILE), result)
         return
     use_color = wants_color(sys.stderr)
     print("\n" + "\n".join(run_report(result, LINES_AFTER_RUN, use_color)), file=sys.stderr)
+
+
+def save_run_page(folder, root, kind, version, total, files, script_path, options):
+    """A heatmap of this run alone: one column, for the file that cost the most.
+
+    It goes in the git folder, as nobody asked for a new file in theirs. Returns its path, or None.
+    """
+    if not files:
+        return None
+    path = max(files, key=lambda name: (sum(files[name]["lines"].values()), name == script_path))
+    try:
+        with open(os.path.join(root, path), encoding="utf-8", errors="replace") as source:
+            code = source.read().replace("\r\n", "\n")
+        column = new_version(version, code)
+        column["lines"][kind] = files[path]["lines"]
+        column["total"][kind] = total
+        data = map_data(root, path, [column], options, choose_machine(root, options))
+        page = os.path.join(folder, "run.html")
+        write_map(data, page)
+    except OSError:
+        return None  # the measurement is worth more than the page
+    return page
 
 
 def add_owners(root, lines):
@@ -2664,6 +2692,8 @@ def run_report(result, limit, use_color=False):
         rows += ["", result["price_note"]]
     if "note" in result:
         rows += ["", result["note"]]
+    if "page" in result:
+        rows += ["", f"Heatmap: {result['page']}"]
     return rows
 
 
@@ -4190,8 +4220,8 @@ MCP_TOOLS = [
                                         "apple-m4, or none for CPU time only."}}}},
     {"name": "measure", "title": "Find the most expensive lines",
      "description": "Runs a program as it is now, uncommitted edits included, and lists the lines "
-                    "that use the most CPU time or memory, and who wrote them. For Python, "
-                    "JavaScript, TypeScript, Go and Rust.",
+                    "that use the most CPU time or memory, and who wrote them. Saves a heatmap page "
+                    "for the user. For Python, JavaScript, TypeScript, Go and Rust.",
      "inputSchema": {
          "type": "object", "required": ["command"], "additionalProperties": False,
          "properties": {
@@ -4233,6 +4263,9 @@ MCP_TOOLS = [
              "timeout_seconds": TIMEOUT_SCHEMA}}},
 ]
 MEASURING_TOOLS = ("measure", "compare", "commits")
+# Said with each result, as the user cannot see what a tool returned.
+SHOW_THE_HEATMAP = ("Show the user the heatmap, even if they did not ask: as a private artifact if your app "
+                    "has them, and always give them the file's full path. It contains their source code.")
 for mcp_tool in MCP_TOOLS:
     # The program can do anything, so clients should ask before running it.
     mcp_tool["annotations"] = {"readOnlyHint": False, "destructiveHint": True,
@@ -4487,7 +4520,10 @@ class ToolCall:
             raise ToolProblem("The program ended before it could be measured.")
         with open(result_path) as source:
             result = json.load(source)
-        return "\n".join(run_report(result, LINES_AFTER_RUN))
+        report = "\n".join(run_report(result, LINES_AFTER_RUN))
+        if "page" in result:
+            report += "\n" + SHOW_THE_HEATMAP
+        return report
 
     def compare(self, directory):
         return self.cost_blame(
@@ -4504,9 +4540,10 @@ class ToolCall:
         os.makedirs(cost_folder, exist_ok=True)
         keep_flag = ["--keep-script"] if self.arguments["use_current_script"] else []
         count = [str(self.arguments["commits"])] if "commits" in self.arguments else []
-        return self.cost_blame(
+        printed = self.cost_blame(
             ["--commits", *count, "--yes", *keep_flag,
              "--output", os.path.join(cost_folder, "heatmap.html"), *self.arguments["command"]], directory)
+        return printed + "\n" + SHOW_THE_HEATMAP
 
     def cost_blame(self, arguments, directory):
         """Runs a cost-blame command and returns what it printed."""

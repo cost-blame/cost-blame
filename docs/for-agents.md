@@ -29,6 +29,8 @@ Do not guess it for them.
    or charges anything, and tell the user which command you picked.
 2. `git-cost-blame python app.py` lists the lines that cost the most. Improve the first one. Leave lines
    under 5% alone.
+   Every run also saves a heatmap page and prints its path (`page` in JSON). **Show it to the user**
+   without being asked: as a private artifact if your app has them, and always give the full path.
 3. `git-cost-blame compare --yes python app.py` runs the last commit and your edit in turns. Only say that it
    is faster if the answer is `CHEAPER`. If it says that the output changed, find out why.
 4. Run the project's tests.
