@@ -7,6 +7,7 @@ def command_commits(arguments):
     parser.add_argument("--mem", action="store_true", help="also measure memory (Python only, slower)")
     parser.add_argument("--yes", action="store_true", help="do not ask before running")
     add_price_options(parser)
+    add_while_option(parser)
     parser.add_argument("--file", help="draw this file, and measure the commits that changed it "
                                        "(default: draw the most expensive file)")
     parser.add_argument("--keep-script", action="store_true",
@@ -343,6 +344,8 @@ def command_for_copy(python, root, scratch, kind, options, command_words):
         command.append("--mem")
     if options.keep_script:
         command.append("--hide-script")
+    if options.while_command:
+        command.append(f"--while={options.while_command}")
     if options.module:
         command.append("-m")
     return command + command_words

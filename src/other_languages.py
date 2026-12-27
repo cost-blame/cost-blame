@@ -45,6 +45,8 @@ def run_other_language(language, options, paths, destination, history_path, mach
         exit_code = measure(options.target, options.target_arguments, reader, folder)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
+    if options.stopped_is_done and exit_code in (130, 143):
+        exit_code = 0  # --while stopped it
     if options.copy_of:
         if exit_code != 0:
             sys.exit(exit_code)

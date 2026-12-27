@@ -17,18 +17,14 @@ def choose_python(options):
         options.target, options.target_arguments = words[0], words[1:]
     if not options.module and language_of(options.target) != "python":
         return None
+    keep_in_one_process(options)
 
     python = None
     if named_python is not None and os.sep in named_python:
         python = os.path.abspath(named_python)
-    folders = [os.getcwd(), repo_root()]
-    environments = [os.environ.get("VIRTUAL_ENV")]
-    environments += [os.path.join(folder, name) for folder in folders for name in (".venv", "venv")]
-    for environment in environments:
-        if python is None and environment:
-            candidate = os.path.join(os.path.abspath(environment), "bin", "python")
-            if os.path.exists(candidate):
-                python = candidate
+    environment_folder = project_environment([os.getcwd(), repo_root()])
+    if python is None and environment_folder is not None:
+        python = os.path.join(environment_folder, "python")
     if python is None and (named_python is not None or has_own_environment()):
         own_folder = os.path.dirname(sys.executable) if has_own_environment() else None
         search = [folder for folder in os.environ.get("PATH", "").split(os.pathsep)
@@ -38,8 +34,9 @@ def choose_python(options):
             python = shutil.which("python3", path=os.pathsep.join(search))
         if python is None and named_python is not None:
             fail(f"could not find {named_python}")
-    if python is None and options.module and options.target == "pytest":
-        python = python_of_program("pytest")
+    if python is None and options.module and options.target in PYTHON_COMMANDS.values():
+        commands = {module: command for command, module in PYTHON_COMMANDS.items()}
+        python = python_of_program(commands[options.target])
     if python is None or python == sys.executable:
         return sys.executable
     checked = subprocess.run([python, "-c", "import sys; print(sys.version_info >= (3, 9))"],
@@ -55,15 +52,62 @@ SHELL_SYNTAX = re.compile(r"&&|\|\||[;|<>`$*]")
 ONE_PROCESS_FLAGS = {"jest": ["--runInBand"], "vitest": ["--pool=threads"]}
 
 
+# Commands that start a Python app. Each is run as the module behind it, so that it gets measured.
+PYTHON_COMMANDS = {
+    "pytest": "pytest", "uvicorn": "uvicorn", "flask": "flask", "fastapi": "fastapi",
+    "hypercorn": "hypercorn", "django-admin": "django"}
+# These start other processes to run your code, and only the process that is started is measured.
+WORKER_SERVERS = {"gunicorn", "uwsgi"}
+
+
+def project_environment(folders):
+    """The folder with `python` of the virtual environment in use here, or None."""
+    environments = [os.environ.get("VIRTUAL_ENV")]
+    environments += [os.path.join(folder, name) for folder in folders for name in (".venv", "venv")]
+    for environment in environments:
+        if environment:
+            programs = os.path.join(os.path.abspath(environment), "bin")
+            if os.path.exists(os.path.join(programs, "python")):
+                return programs
+    return None
+
+
 def use_typed_command(options):
     """Turns what people type, such as `pytest` or `npm test`, into something to measure."""
     if options.module:
         return
-    if options.target == "pytest" and not os.path.exists(options.target):
+    is_command = not os.path.exists(options.target)
+    if options.target in PYTHON_COMMANDS and is_command:
+        options.target = PYTHON_COMMANDS[options.target]
         options.module = True
+    elif options.target in WORKER_SERVERS and is_command:
+        fail(f"{options.target} runs your code in worker processes, which are not measured. Start "
+             "the app with one process instead, such as `uvicorn app:app`, `flask --app app run` "
+             "or `python app.py`")
     elif options.target in PACKAGE_RUNNERS and not os.path.exists(options.target):
         words = package_script_command(options.target, options.target_arguments)
         options.target, options.target_arguments = words[0], words[1:]
+
+
+def keep_in_one_process(options):
+    """Switches off automatic reloading, which would run your code in a process not measured."""
+    words = list(options.target_arguments)
+    name = options.target if options.module else os.path.basename(options.target)
+    if name == "uvicorn":
+        words = [word for word in words if word != "--reload"]
+    elif name == "flask" and "run" in words and ("--reload" in words or "--debug" in words):
+        words = [word for word in words if word != "--reload"]
+        if "--no-reload" not in words:
+            words.append("--no-reload")
+    elif name == "fastapi" and words[:1] == ["dev"] and "--no-reload" not in words:
+        words = [*(word for word in words if word != "--reload"), "--no-reload"]
+    elif name in ("django", "manage.py") and words[:1] == ["runserver"]:
+        if "--noreload" not in words:
+            words.append("--noreload")
+    if words != options.target_arguments:
+        options.target_arguments = words
+        print("cost-blame: auto-reload is off while measuring, so that your code runs here",
+              file=sys.stderr)
 
 
 def package_script_command(runner, arguments):
@@ -87,6 +131,9 @@ def package_script_command(runner, arguments):
     if not words or SHELL_SYNTAX.search(script):
         fail(hint)
     program, rest = words[0], words[1:]
+    # nodemon restarts the file when it changes, in a process of its own.
+    if program == "nodemon" and len(rest) == 1 and rest[0].endswith(JAVASCRIPT_ENDINGS):
+        program = "node"
     if program == "node":
         if "--test" in rest:
             rest = [*node_test_flags(), *rest]

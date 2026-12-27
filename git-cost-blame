@@ -4,6 +4,7 @@
   git cost-blame app.py                  the most expensive lines
   git cost-blame --commits 5 app.py      heatmap across the last 5 commits
   git cost-blame compare app.py          compare your edit with the last commit
+  git cost-blame uvicorn app:app         a server: use it, then press Ctrl-C
   git cost-blame machine                 choose the machine for dollar estimates
   git cost-blame setup                   add it to your coding agents
 
@@ -12,6 +13,7 @@ Runs your program for real. Also: app.ts, app.js, go run ., go test, cargo run.
 Options go before the program:
   --machine m7i.large              dollars on that machine, just this once
   --mem                            memory instead of CPU time (Python only, slower)
+  --while "COMMAND"                for a server: run COMMAND while it runs, then stop it
   --json                           the result as JSON, for scripts and agents
 
 Guide and issues: https://github.com/cost-blame/cost-blame
@@ -36,6 +38,7 @@ import runpy
 import shlex
 import shutil
 import signal
+import socket
 import statistics
 import subprocess
 import sys
@@ -50,7 +53,7 @@ import warnings
 import zipfile
 from collections import defaultdict
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 MCP_SERVER_INFO = {"name": "cost-blame", "version": VERSION}
 GITHUB_REPO = "cost-blame/cost-blame"
 SAMPLE_SECONDS = 0.005
@@ -120,6 +123,9 @@ RAMPS_256 = {
     "mem": [53, 54, 55, 91, 127, 133, 168, 167, 173, 209, 215, 221, 226],
     "dollars": [22, 28, 34, 70, 106, 148, 142, 178, 214, 208, 202, 160, 196],
 }
+THREAD_SAMPLE_SECONDS = 0.005
+# A timing of another thread that runs this much CPU time has met one long call, so it ends.
+MOST_CPU_WHILE_TIMING_NANOSECONDS = 100_000_000
 CELL_WIDTH = 10
 NARROWEST_CODE = 20
 SHORT_GO_RUN = 0.5  # seconds: fewer than 50 samples
@@ -532,16 +538,26 @@ class LineTimer:
     loop. The line a sample lands on is often not the line that used the time.
     """
 
-    def __init__(self, paths, when_finished):
+    def __init__(self, paths, when_finished, overhead=None, now=None):
         self.paths = paths
+        # With several threads, time waiting for another thread must not count, so their lines
+        # are timed by the CPU time of the thread alone.
+        self.now = now or time.perf_counter_ns
         self.active = False
-        self.overhead = 0.0
+        self.overhead = overhead or 0.0
         self.when_finished = lambda: None
-        self.overhead = statistics.median(self._measure_overhead() for _ in range(9))
+        if overhead is None:
+            self.overhead = statistics.median(self._measure_overhead() for _ in range(9))
         self.when_finished = when_finished
 
-    def start(self, frame, wanted_nanoseconds):
-        self.active = True
+    def start(self, frame, wanted_nanoseconds, cpu_used=None, clock=None):
+        """Times from now on. cpu_used is given to start the timing of another thread.
+
+        With several threads, clock counts the CPU time of the thread being timed alone.
+        """
+        self.clock = clock or cpu_nanoseconds
+        self.active = False  # another thread must not report a line before this is all set up
+        self.is_own_thread = cpu_used is None
         self.first_line = line_of(frame)
         # Unknown at first: this line is already under way, and switching timing on is slow.
         self.current_line = None
@@ -554,15 +570,18 @@ class LineTimer:
         self.visits = defaultdict(int)
         self.lines_timed = 0
         self.traced_frames = []
+        self.already_counted = 0  # nanoseconds accounted for since cpu_checked
+        self.cpu_checked = self.clock() if cpu_used is None else cpu_used
+        self.started = self.paused = self.resumed = self.now()
+        self.active = True
         while frame is not None:
             if self.paths.lookup(frame.f_code.co_filename) is not None:
                 frame.f_trace = self._on_line
                 self.traced_frames.append(frame)
             frame = frame.f_back
-        self.already_counted = 0  # nanoseconds accounted for since cpu_checked
-        self.cpu_checked = cpu_nanoseconds()
-        self.started = self.paused = self.resumed = time.perf_counter_ns()
-        sys.settrace(self._on_call)
+        # Another thread has its tracer already, and it passes calls on to this one.
+        if self.is_own_thread:
+            sys.settrace(self._on_call)
 
     def _add_time(self, now):
         if self.current_line is None:
@@ -575,7 +594,7 @@ class LineTimer:
         spent = now - self.resumed
         if spent > LONG_LINE_NANOSECONDS:
             # It may have been waiting, for example on a network. Count only CPU time.
-            cpu_now = cpu_nanoseconds()
+            cpu_now = self.clock()
             cpu_spent = cpu_now - self.cpu_checked - self.already_counted
             spent = max(0, min(spent, cpu_spent))
             self.cpu_checked = cpu_now
@@ -591,15 +610,15 @@ class LineTimer:
             # A test or debugger saved this tracer while timing, and put it back later.
             sys.settrace(None)
             return None
-        self._add_time(time.perf_counter_ns())
+        self._add_time(self.now())
         is_repo_code = self.paths.lookup(frame.f_code.co_filename) is not None
         if is_repo_code and line_of(frame) == self.first_line:
             self.is_loop = True  # a function that is called again and again
-        self.resumed = time.perf_counter_ns()
+        self.resumed = self.now()
         return self._on_line if is_repo_code else None
 
     def _on_line(self, frame, event, _argument):
-        now = time.perf_counter_ns()
+        now = self.now()
         if not self.active:
             return None
         self._add_time(now)
@@ -616,7 +635,7 @@ class LineTimer:
                 self.lap_start = line
                 self.started = self.paused = now
                 self.already_counted = 0
-                cpu_now = cpu_nanoseconds()
+                cpu_now = self.clock()
                 self.seconds_before_timing = (cpu_now - self.cpu_checked) / 1e9
                 self.cpu_checked = cpu_now
             elif self.is_loop and line == self.lap_start:
@@ -631,17 +650,18 @@ class LineTimer:
         if self.lines_timed >= MOST_LINES_TIMED:
             self.finish()
             return None
-        self.resumed = time.perf_counter_ns()
+        self.resumed = self.now()
         return self._on_line
 
     def finish_early(self):
-        if sys.gettrace() == self._on_call:
-            self._add_time(time.perf_counter_ns())
+        # Only its own thread can read the clock that the line under way is timed with.
+        if self.is_own_thread and sys.gettrace() == self._on_call:
+            self._add_time(self.now())
         self.finish()
 
     def finish(self):
         # Leaves it alone if the script has since installed a tracer of its own.
-        if sys.gettrace() == self._on_call:
+        if self.is_own_thread and sys.gettrace() == self._on_call:
             sys.settrace(None)
         self.active = False
         for frame in self.traced_frames:
@@ -662,9 +682,9 @@ class LineTimer:
         # Named as if it were in the repo, so that its lines get timed.
         program = compile(code, os.path.join(self.paths.root, "timing check"), "exec")
         exec(program, {})
-        started = time.perf_counter_ns()
+        started = self.now()
         exec(program, {})
-        normal_nanoseconds = time.perf_counter_ns() - started
+        normal_nanoseconds = self.now() - started
         self.start(sys._getframe(), LINE_TIMING_NANOSECONDS)
         exec(program, {})
         self.finish()
@@ -673,7 +693,7 @@ class LineTimer:
 
 
 class CpuMeter:
-    """Samples the main thread. Library time is billed to the repo line that called it."""
+    """Samples the CPU time used. Library time is billed to the repo line that called it."""
 
     unit = "seconds"
     missed_peak = 0
@@ -685,8 +705,12 @@ class CpuMeter:
         self.sampled_seconds = 0.0
         self.shares_by_first_line = {}  # how loops split their cost, by where a sample landed
         self.line_timer = LineTimer(paths, self._split_between_lines)
+        self.threads = ThreadSampler(paths, self)
+        self.uses_thread_clock = False
 
     def start(self):
+        self.process_time_at_start = cpu_nanoseconds()
+        self.threads.start()
         self.last_cpu_time = cpu_nanoseconds() / 1e9
         signal.signal(signal.SIGPROF, self._sample)
         signal.setitimer(signal.ITIMER_PROF, SAMPLE_SECONDS, SAMPLE_SECONDS)
@@ -694,6 +718,11 @@ class CpuMeter:
     def _sample(self, _signal_number, frame):
         if frame is None or frame.f_code.co_filename == __file__:
             return  # interrupted this tool, so leave it to the next sample
+        if self.threads.has_threads and not self.uses_thread_clock:
+            # From here on, the other threads are charged for their own CPU time.
+            self.uses_thread_clock = True
+            self.last_cpu_time = time.thread_time()
+            return
         if self.line_timer.active:
             in_repo = self.paths.lookup(frame.f_code.co_filename) is not None
             if not in_repo or sys.gettrace() != self.line_timer._on_call:
@@ -701,7 +730,7 @@ class CpuMeter:
                 self.line_timer.finish_early()
             return
         # Weight by elapsed CPU time: one long C call delivers only one signal.
-        now = cpu_nanoseconds() / 1e9
+        now = self._main_cpu_seconds()
         elapsed = now - self.last_cpu_time
         self.last_cpu_time = now
         self.total += elapsed
@@ -717,27 +746,38 @@ class CpuMeter:
         if elapsed > 2 * SAMPLE_SECONDS:
             # Something slow held up the signal. Look long enough to see it come around.
             wanted_nanoseconds = int(3 * elapsed * 1e9)
-        self.line_timer.start(repo_frame, wanted_nanoseconds)
+        clock = time.thread_time_ns if self.uses_thread_clock else None
+        self.line_timer.start(repo_frame, wanted_nanoseconds, clock=clock)
+
+    def _main_cpu_seconds(self):
+        return time.thread_time() if self.uses_thread_clock else cpu_nanoseconds() / 1e9
 
     def _split_between_lines(self):
         timer = self.line_timer
+        self.charge_timed(timer, self.sampled_seconds)
+        if timer.lap_start is not None:
+            self.last_cpu_time = self._main_cpu_seconds()  # leaves out the time spent on timing
+
+    def charge_timed(self, timer, sampled_seconds):
+        """Charges what one timing found, and the sample that started it."""
         seconds_by_line = timer.seconds_by_line()
         timed_seconds = sum(seconds_by_line.values())
-        self.sampled_seconds += timer.seconds_before_timing
+        sampled_seconds += timer.seconds_before_timing
         self.total += timer.seconds_before_timing
         for line, seconds in seconds_by_line.items():
             self._charge(line, seconds)
-        if timer.is_loop and timed_seconds > 0:
+        # Another thread can move on between the look at it and the start of its timing. Then the
+        # line it was seen on is not the one that was timed, so go by what was timed.
+        moved_on = not timer.is_own_thread and not timer.is_loop
+        if (timer.is_loop or moved_on) and timed_seconds > 0:
             shares = {line: seconds / timed_seconds for line, seconds in seconds_by_line.items()}
             self.shares_by_first_line[timer.first_line] = shares
         # At the end of a loop there is no next lap to time, so use the split seen earlier.
         # Code that runs only once has none, so its cost goes to the line the sample landed on.
         shares = self.shares_by_first_line.get(timer.first_line, {timer.first_line: 1.0})
         for line, share in shares.items():
-            self._charge(line, self.sampled_seconds * share)
+            self._charge(line, sampled_seconds * share)
         self.total += timed_seconds
-        if timer.lap_start is not None:
-            self.last_cpu_time = cpu_nanoseconds() / 1e9  # leaves out the time spent on timing
 
     def _charge(self, line, seconds):
         filename, line_number = line
@@ -750,6 +790,161 @@ class CpuMeter:
         signal.signal(signal.SIGPROF, signal.SIG_IGN)
         if self.line_timer.active:
             self.line_timer.finish_early()
+        self.threads.stop()
+        if self.threads.has_threads:
+            used = (cpu_nanoseconds() - self.process_time_at_start) / 1e9
+            self.total = max(self.total, used)
+
+
+# ---- Python programs with several threads, such as web servers ----
+#
+# The signal that samples a program only ever runs in its main thread. So a second thread looks at
+# the others: how much CPU time each one has used, and which line it is on. Then it times that
+# thread's lines for a moment, the same way as in the main thread.
+
+THREAD_BASIC_INFO = 3  # what macOS calls the part of thread_info that has the CPU time
+
+
+class MacThreadInfo(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_int) for name in (
+        "user_seconds", "user_microseconds", "system_seconds", "system_microseconds",
+        "cpu_usage", "policy", "run_state", "flags", "suspend_count", "sleep_time")]
+
+
+def thread_cpu_nanoseconds(ident):
+    """CPU time one running thread has used, or None if it cannot be read."""
+    if sys.platform != "darwin":
+        try:
+            return time.clock_gettime_ns(time.pthread_getcpuclockid(ident))
+        except (OSError, OverflowError):
+            return None
+    library = ctypes.CDLL(None)
+    library.pthread_mach_thread_np.argtypes = [ctypes.c_void_p]
+    library.pthread_mach_thread_np.restype = ctypes.c_uint
+    info = MacThreadInfo()
+    count = ctypes.c_uint(ctypes.sizeof(info) // ctypes.sizeof(ctypes.c_int))
+    failed = library.thread_info(library.pthread_mach_thread_np(ident), THREAD_BASIC_INFO,
+                                 ctypes.byref(info), ctypes.byref(count))
+    if failed:
+        return None
+    seconds = info.user_seconds + info.system_seconds
+    microseconds = info.user_microseconds + info.system_microseconds
+    return seconds * 1_000_000_000 + microseconds * 1000
+
+
+class ThreadState:
+    """What is known about one thread other than the main one."""
+
+    def __init__(self, line_timer):
+        self.line_timer = line_timer
+        self.cpu_used = 0  # nanoseconds, when it was last charged
+        self.sampled_seconds = 0.0
+
+
+class ThreadSampler:
+    """Charges the CPU time of the other threads to the lines they run."""
+
+    def __init__(self, paths, meter):
+        self.paths = paths
+        self.meter = meter
+        self.states = {}  # by thread ident, only threads that started while measuring
+        self.lock = threading.RLock()
+        self.is_finished = threading.Event()
+        self.watcher = threading.Thread(target=self._watch, daemon=True)
+        self.has_threads = False
+        timing_check = LineTimer(paths, lambda: None)
+        self.overhead = timing_check.overhead
+        self.this_thread = threading.local()  # tells a new thread from an ended one with its ident
+
+    def start(self):
+        if sys.gettrace() is None:
+            # Gives each new thread a tracer. Without one, its lines cannot be timed later.
+            threading.settrace(self._on_call)
+
+    def stop(self):
+        threading.settrace(None)
+        self.is_finished.set()
+        if self.watcher.ident is not None:
+            self.watcher.join()
+        with self.lock:
+            for ident, state in self.states.items():
+                if state.line_timer.active:
+                    state.line_timer.finish_early()
+
+    def _on_call(self, frame, event, argument):
+        """Runs in the other threads, at every call. Does next to nothing unless timing is on."""
+        if threading.current_thread() is self.watcher:
+            sys.settrace(None)
+            return None
+        ident = threading.get_ident()
+        state = self.states.get(ident)
+        if state is None or not hasattr(self.this_thread, "is_known"):
+            self.this_thread.is_known = True
+            if self.is_finished.is_set():
+                sys.settrace(None)
+                return None
+            self.has_threads = True
+            line_timer = LineTimer(self.paths, lambda: self._charge_timed(ident),
+                                   overhead=self.overhead)
+            with self.lock:
+                if state is not None and state.line_timer.active:
+                    state.line_timer.finish_early()
+                self.states[ident] = ThreadState(line_timer)
+                # Only now, as even an idle watcher uses CPU time that would count as the program's.
+                if self.watcher.ident is None:
+                    self.watcher.start()
+            return None
+        if state.line_timer.active:
+            return state.line_timer._on_call(frame, event, argument)
+        return None
+
+    def _watch(self):
+        while not self.is_finished.wait(THREAD_SAMPLE_SECONDS):
+            with self.lock:
+                for ident, state in list(self.states.items()):
+                    # Read anew for each thread, as starting a timing gives others time to move.
+                    self._look_at(ident, state, sys._current_frames().get(ident))
+
+    def _look_at(self, ident, state, frame):
+        if frame is None:
+            if state.line_timer.active:
+                state.line_timer.finish_early()  # the thread ended while being timed
+            return
+        used = thread_cpu_nanoseconds(ident)
+        if used is None:
+            return
+        if state.line_timer.active:
+            if used - state.cpu_used > MOST_CPU_WHILE_TIMING_NANOSECONDS:
+                state.line_timer.finish_early()  # one long call gives no lines to time
+            return
+        seconds = (used - state.cpu_used) / 1e9
+        if seconds < THREAD_SAMPLE_SECONDS:
+            return
+        state.cpu_used = used
+        self.meter.total += seconds
+        repo_frame = self.paths.nearest_frame(frame)
+        if repo_frame is None:
+            return
+        state.sampled_seconds = seconds
+        state.line_timer.start(repo_frame, LINE_TIMING_NANOSECONDS, cpu_used=used,
+                               clock=time.thread_time_ns)
+
+    def _charge_timed(self, ident):
+        state = self.states[ident]
+        with self.lock:
+            self.meter.charge_timed(state.line_timer, state.sampled_seconds)
+            used = thread_cpu_nanoseconds(ident)
+            if used is not None:
+                state.cpu_used = used  # leaves out the time spent on timing
+def is_server_waiting_for_work(frame):
+    """A server with no request to answer is not slow, so that time is not worth reporting.
+
+    True for the servers that come with Python, which Flask and Django use to develop with.
+    """
+    if frame is None or os.path.basename(frame.f_code.co_filename) != "selectors.py":
+        return False
+    caller = frame.f_back
+    return caller is not None and caller.f_code.co_name == "serve_forever"
 
 
 class WaitWatcher:
@@ -781,6 +976,9 @@ class WaitWatcher:
             elapsed, used = now - clock, cpu_now - cpu
             clock, cpu = now, cpu_now
             frame = sys._current_frames().get(self.main_thread)
+            if is_server_waiting_for_work(frame):
+                line = None
+                continue
             frame = self.paths.nearest_frame(frame)
             previous, line = line, None
             if frame is not None and frame.f_lineno:
@@ -1080,6 +1278,9 @@ def measured_run(arguments):
     parser.add_argument("--mem", action="store_true",
                         help="memory held at the peak, instead of CPU time (Python only, slower)")
     add_price_options(parser)
+    add_while_option(parser)
+    # Set by --while: it stops the program itself, so a stopped run is a finished one.
+    parser.add_argument("--stopped-is-done", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("-m", dest="module", action="store_true", help="run a module")
     # Set by --commits: the user's own checkout, which this run must not load code from.
     parser.add_argument("--copy-of", help=argparse.SUPPRESS)
@@ -1097,6 +1298,9 @@ def measured_run(arguments):
         parser.error("dollars come from CPU time, so they do not work with --mem")
     if options.json:
         run_for_json(options)
+    if options.while_command:
+        run_while(options)
+        sys.exit(0)
     python = None if options.python_chosen else choose_python(options)
     if options.mem and __name__ == "__main__":
         python = python or sys.executable
@@ -1140,6 +1344,8 @@ def measured_run(arguments):
 
     # Runs even if the script raises or calls sys.exit, which then carry on as normal.
     succeeded = False
+    stopped_by = None
+    catch_stop_requests()
     watcher = None if options.mem or options.copy_of else WaitWatcher(paths)
     if watcher:
         watcher.start()
@@ -1151,6 +1357,13 @@ def measured_run(arguments):
         else:
             yield functools.partial(runpy.run_path, script, run_name="__main__")
         succeeded = True
+    except KeyboardInterrupt as stop:
+        stopped_by = getattr(stop, "signal_number", signal.SIGINT)
+        succeeded = options.stopped_is_done
+        for signal_number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(signal_number, signal.SIG_IGN)  # so that saving is not cut short
+        if not options.stopped_is_done:
+            print("\ncost-blame: stopped. This is what was measured until then.", file=sys.stderr)
     except SystemExit as exit_request:
         succeeded = exit_request.code in (None, 0)
         raise
@@ -1171,6 +1384,8 @@ def measured_run(arguments):
                 script_path = None
             save_profile(meter, paths.root, destination, history_path, kind, version, script_path,
                          options, machine)
+    if stopped_by and not options.stopped_is_done:
+        sys.exit(128 + stopped_by)
 
 
 def add_json_option(parser):
@@ -1240,9 +1455,166 @@ def run_arguments(options):
         arguments.append("--hide-script")
     if options.module:
         arguments.append("-m")
+    if options.while_command:
+        arguments.append(f"--while={options.while_command}")
+    if options.stopped_is_done:
+        arguments.append("--stopped-is-done")
     return [*arguments, options.target, *options.target_arguments]
 
 
+# ---- Programs that keep running, such as servers ----
+#
+# Ctrl-C stops one, and what was measured until then is reported. With --while, cost-blame starts
+# the program, runs another command that gives it work, and then stops it.
+
+LOCAL_ADDRESS = re.compile(r"(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d{2,5})\b")
+SECONDS_TO_START_LISTENING = 60
+# Without a port in the command, for a program that never listens on one, such as a queue worker.
+SECONDS_TO_WAIT_FOR_ANY_PORT = 10
+SECONDS_FOR_A_SERVER_TO_STOP = 30
+
+
+class Stopped(KeyboardInterrupt):
+    """The program was asked to end, the same way as with Ctrl-C."""
+
+    def __init__(self, signal_number):
+        super().__init__(signal_number)
+        self.signal_number = signal_number
+
+
+def raise_stopped(signal_number, _frame):
+    raise Stopped(signal_number)
+
+
+def catch_stop_requests():
+    """Without this, ending a program from outside loses everything that was measured."""
+    for signal_number in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(signal_number) == signal.SIG_DFL:
+            signal.signal(signal_number, raise_stopped)
+
+
+def add_while_option(parser):
+    parser.add_argument("--while", dest="while_command", metavar="COMMAND",
+                        help="for a server: run this command while it runs, then stop it")
+
+
+def is_listening(port):
+    try:
+        with socket.create_connection(("localhost", port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def process_and_children(process_id):
+    listing = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True)
+    children = defaultdict(list)
+    for row in listing.stdout.split("\n"):
+        if row.strip():
+            child, parent = row.split()
+            children[int(parent)].append(int(child))
+    found = [process_id]
+    for parent in found:  # grows while it is read
+        found.extend(children[parent])
+    return found
+
+
+def is_listening_on_any_port(process_id):
+    """Whether the program, or one it started, waits for connections."""
+    process_ids = process_and_children(process_id)
+    if sys.platform == "darwin":
+        listed = ",".join(str(number) for number in process_ids)
+        found = subprocess.run(["lsof", "-a", "-p", listed, "-iTCP", "-sTCP:LISTEN", "-t"],
+                               capture_output=True)
+        return bool(found.stdout.strip())
+    listening = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(table) as source:
+                rows = [row.split() for row in source.readlines()[1:]]
+        except OSError:
+            continue
+        listening.update(f"socket:[{row[9]}]" for row in rows if row[3] == "0A")
+    for number in process_ids:
+        folder = f"/proc/{number}/fd"
+        try:
+            if any(os.readlink(os.path.join(folder, name)) in listening
+                   for name in os.listdir(folder)):
+                return True
+        except OSError:
+            continue  # it ended, or is not ours to look at
+    return False
+
+
+def wait_until_ready(server, port):
+    """Waits for the program to accept connections. Says False if it ended or never did."""
+    if port is None:
+        # The command may be a script that has the address inside it.
+        give_up_at = time.monotonic() + SECONDS_TO_WAIT_FOR_ANY_PORT
+        while server.poll() is None and time.monotonic() < give_up_at:
+            if is_listening_on_any_port(server.pid):
+                return True
+            time.sleep(0.1)
+        return server.poll() is None
+    give_up_at = time.monotonic() + SECONDS_TO_START_LISTENING
+    while server.poll() is None and time.monotonic() < give_up_at:
+        if is_listening(port):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def stop_server(server):
+    if server.poll() is None:
+        server.send_signal(signal.SIGTERM)
+    try:
+        server.wait(timeout=SECONDS_FOR_A_SERVER_TO_STOP)
+    except subprocess.TimeoutExpired:
+        server.kill()
+        server.wait()
+        print("cost-blame: the program did not stop when asked, so it was ended",
+              file=sys.stderr)
+
+
+def run_while(options):
+    """Measures the program while the --while command runs."""
+    address = LOCAL_ADDRESS.search(options.while_command)
+    port = int(address[1]) if address else None
+    if port is not None and is_listening(port):
+        fail(f"something is already listening on port {port}. Stop it first, or it would get "
+             "the work instead of your program.")
+    if not options.scratch and not options.copy_of:
+        ask_once_for_machine(repo_root())
+    arguments = [word for word in run_arguments(options) if not word.startswith("--while=")]
+    if not options.python_chosen:
+        arguments.remove("--python-chosen")
+    arguments.insert(1, "--stopped-is-done")
+    # So that `python load.py` finds the same Python and packages as the program does.
+    environment = dict(os.environ)
+    folders = [os.getcwd(), repo_root(), *([options.copy_of] if options.copy_of else [])]
+    programs = project_environment(folders)
+    if programs is not None:
+        environment["PATH"] = programs + os.pathsep + environment.get("PATH", "")
+    catch_stop_requests()
+    server = subprocess.Popen([sys.executable, os.path.realpath(__file__), *arguments])
+    try:
+        if not wait_until_ready(server, port):
+            stop_server(server)
+            waited_for = f"accept connections on port {port}" if port else "keep running"
+            sys.exit(f"cost-blame: the program did not {waited_for}, so --while was not run")
+        work = subprocess.run(options.while_command, shell=True, stdout=2, env=environment)
+        ended_by_itself = server.poll() is not None
+        stop_server(server)
+    except KeyboardInterrupt:
+        stop_server(server)
+        sys.exit(130)
+    if work.returncode != 0:
+        sys.exit(f"cost-blame: the --while command failed (exit {work.returncode})")
+    if ended_by_itself:
+        print("cost-blame: the program ended before the --while command did", file=sys.stderr)
+    # A program that was told to stop may say so in its exit code.
+    if server.returncode not in (0, 130, 143, -signal.SIGINT, -signal.SIGTERM):
+        sys.exit(server.returncode)
 def choose_python(options):
     """Finds the Python that has the project's packages. Returns None for other languages.
 
@@ -1262,18 +1634,14 @@ def choose_python(options):
         options.target, options.target_arguments = words[0], words[1:]
     if not options.module and language_of(options.target) != "python":
         return None
+    keep_in_one_process(options)
 
     python = None
     if named_python is not None and os.sep in named_python:
         python = os.path.abspath(named_python)
-    folders = [os.getcwd(), repo_root()]
-    environments = [os.environ.get("VIRTUAL_ENV")]
-    environments += [os.path.join(folder, name) for folder in folders for name in (".venv", "venv")]
-    for environment in environments:
-        if python is None and environment:
-            candidate = os.path.join(os.path.abspath(environment), "bin", "python")
-            if os.path.exists(candidate):
-                python = candidate
+    environment_folder = project_environment([os.getcwd(), repo_root()])
+    if python is None and environment_folder is not None:
+        python = os.path.join(environment_folder, "python")
     if python is None and (named_python is not None or has_own_environment()):
         own_folder = os.path.dirname(sys.executable) if has_own_environment() else None
         search = [folder for folder in os.environ.get("PATH", "").split(os.pathsep)
@@ -1283,8 +1651,9 @@ def choose_python(options):
             python = shutil.which("python3", path=os.pathsep.join(search))
         if python is None and named_python is not None:
             fail(f"could not find {named_python}")
-    if python is None and options.module and options.target == "pytest":
-        python = python_of_program("pytest")
+    if python is None and options.module and options.target in PYTHON_COMMANDS.values():
+        commands = {module: command for command, module in PYTHON_COMMANDS.items()}
+        python = python_of_program(commands[options.target])
     if python is None or python == sys.executable:
         return sys.executable
     checked = subprocess.run([python, "-c", "import sys; print(sys.version_info >= (3, 9))"],
@@ -1300,15 +1669,62 @@ SHELL_SYNTAX = re.compile(r"&&|\|\||[;|<>`$*]")
 ONE_PROCESS_FLAGS = {"jest": ["--runInBand"], "vitest": ["--pool=threads"]}
 
 
+# Commands that start a Python app. Each is run as the module behind it, so that it gets measured.
+PYTHON_COMMANDS = {
+    "pytest": "pytest", "uvicorn": "uvicorn", "flask": "flask", "fastapi": "fastapi",
+    "hypercorn": "hypercorn", "django-admin": "django"}
+# These start other processes to run your code, and only the process that is started is measured.
+WORKER_SERVERS = {"gunicorn", "uwsgi"}
+
+
+def project_environment(folders):
+    """The folder with `python` of the virtual environment in use here, or None."""
+    environments = [os.environ.get("VIRTUAL_ENV")]
+    environments += [os.path.join(folder, name) for folder in folders for name in (".venv", "venv")]
+    for environment in environments:
+        if environment:
+            programs = os.path.join(os.path.abspath(environment), "bin")
+            if os.path.exists(os.path.join(programs, "python")):
+                return programs
+    return None
+
+
 def use_typed_command(options):
     """Turns what people type, such as `pytest` or `npm test`, into something to measure."""
     if options.module:
         return
-    if options.target == "pytest" and not os.path.exists(options.target):
+    is_command = not os.path.exists(options.target)
+    if options.target in PYTHON_COMMANDS and is_command:
+        options.target = PYTHON_COMMANDS[options.target]
         options.module = True
+    elif options.target in WORKER_SERVERS and is_command:
+        fail(f"{options.target} runs your code in worker processes, which are not measured. Start "
+             "the app with one process instead, such as `uvicorn app:app`, `flask --app app run` "
+             "or `python app.py`")
     elif options.target in PACKAGE_RUNNERS and not os.path.exists(options.target):
         words = package_script_command(options.target, options.target_arguments)
         options.target, options.target_arguments = words[0], words[1:]
+
+
+def keep_in_one_process(options):
+    """Switches off automatic reloading, which would run your code in a process not measured."""
+    words = list(options.target_arguments)
+    name = options.target if options.module else os.path.basename(options.target)
+    if name == "uvicorn":
+        words = [word for word in words if word != "--reload"]
+    elif name == "flask" and "run" in words and ("--reload" in words or "--debug" in words):
+        words = [word for word in words if word != "--reload"]
+        if "--no-reload" not in words:
+            words.append("--no-reload")
+    elif name == "fastapi" and words[:1] == ["dev"] and "--no-reload" not in words:
+        words = [*(word for word in words if word != "--reload"), "--no-reload"]
+    elif name in ("django", "manage.py") and words[:1] == ["runserver"]:
+        if "--noreload" not in words:
+            words.append("--noreload")
+    if words != options.target_arguments:
+        options.target_arguments = words
+        print("cost-blame: auto-reload is off while measuring, so that your code runs here",
+              file=sys.stderr)
 
 
 def package_script_command(runner, arguments):
@@ -1332,6 +1748,9 @@ def package_script_command(runner, arguments):
     if not words or SHELL_SYNTAX.search(script):
         fail(hint)
     program, rest = words[0], words[1:]
+    # nodemon restarts the file when it changes, in a process of its own.
+    if program == "nodemon" and len(rest) == 1 and rest[0].endswith(JAVASCRIPT_ENDINGS):
+        program = "node"
     if program == "node":
         if "--test" in rest:
             rest = [*node_test_flags(), *rest]
@@ -1477,6 +1896,8 @@ def run_other_language(language, options, paths, destination, history_path, mach
         exit_code = measure(options.target, options.target_arguments, reader, folder)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
+    if options.stopped_is_done and exit_code in (130, 143):
+        exit_code = 0  # --while stopped it
     if options.copy_of:
         if exit_code != 0:
             sys.exit(exit_code)
@@ -1601,9 +2022,22 @@ V8_INLINED_CALL = re.compile(r"F(-?\d+)O(-?\d+)(?:I(\d+))?")
 V8_ESCAPE = re.compile(r"\\x([0-9A-Fa-f]{2})|\\u([0-9A-Fa-f]{4})|\\(.)")
 
 
+def without_watching(arguments):
+    """`node --watch app.js` runs app.js in a second process, which is not measured."""
+    kept = []
+    for position, argument in enumerate(arguments):
+        if argument.endswith(JAVASCRIPT_ENDINGS) and not argument.startswith("-"):
+            return kept + arguments[position:]  # the rest belongs to the program
+        if argument != "--watch" and not argument.startswith(("--watch-path", "--watch-preserve")):
+            kept.append(argument)
+    return kept
+
+
 def measure_node(target, arguments, reader, folder):
     if target != "node":
         arguments = [target, *arguments]
+    else:
+        arguments = without_watching(arguments)
     hook_path = os.path.join(folder, "hook.cjs")
     with open(hook_path, "w") as hook:
         hook.write(NODE_HOOK)
@@ -1962,7 +2396,8 @@ GO_TOKEN = re.compile(
     r"//[^\n]*|/\*.*?\*/|`[^`]*`|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'"
     r"|(?P<package>\bpackage\s+main\b)"
     r"|(?P<main>^func\s+main\s*\(\s*\))"
-    r"|(?P<exit>(?<![\w.])os\.Exit\()", re.DOTALL | re.MULTILINE)
+    r"|(?P<exit>(?<![\w.])os\.Exit\()"
+    r"|(?P<signals>\bsignal\.Notify(?:Context)?\()", re.DOTALL | re.MULTILINE)
 GO_IMPORTS = '; import (costBlameOS "os"; costBlamePprof "runtime/pprof"; costBlameSync "sync")'
 GO_WRAPPER = """
 
@@ -1992,9 +2427,22 @@ func main() {
 		panic(err)
 	}
 	defer costBlameStop()
+	//watch
 	costBlameMain()
 }
 """
+
+
+# For a program that does not handle Ctrl-C itself, such as most servers. It would end on the spot,
+# before the profile is written.
+GO_SIGNAL_IMPORTS = '; import (costBlameSignal "os/signal"; costBlameSyscall "syscall")'
+GO_SIGNAL_WATCH = """signals := make(chan costBlameOS.Signal, 1)
+	costBlameSignal.Notify(signals, costBlameOS.Interrupt, costBlameSyscall.SIGTERM)
+	go func() {
+		received := <-signals
+		costBlameStop()
+		costBlameOS.Exit(128 + int(received.(costBlameSyscall.Signal)))
+	}()"""
 
 
 def measure_go(target, arguments, reader, folder):
@@ -2033,7 +2481,8 @@ def measure_go(target, arguments, reader, folder):
         if exit_code != 0:
             print("cost-blame: nothing was measured, because the program ended early",
                   file=sys.stderr)
-            sys.exit(exit_code)
+            # 130 and 143 mean "stopped as asked", so with nothing measured they would mislead.
+            sys.exit(1 if exit_code in (130, 143) else exit_code)
         fail("the program ended without finishing its profile. It may have called os.Exit "
              "or log.Fatal outside its main package.")
     with open(profile, "rb") as source:
@@ -2092,13 +2541,17 @@ def wrap_go_main(go, flags, package, folder, checkout):
         fail(f"{package[0]} is not a program: its package is not main")
     if checkout:
         refuse_files_from(checkout, [os.path.join(details["Dir"], "main.go")])
+    sources = {}
+    for name in [*(details.get("GoFiles") or []), *(details.get("CgoFiles") or [])]:
+        with open(os.path.join(details["Dir"], name), encoding="utf-8", newline="") as source:
+            sources[name] = source.read()
+    handles_signals = any(
+        match["signals"] for code in sources.values() for match in GO_TOKEN.finditer(code))
     replacements = {}
     wrapped = False
-    for name in [*(details.get("GoFiles") or []), *(details.get("CgoFiles") or [])]:
+    for name, code in sources.items():
         original_path = os.path.join(details["Dir"], name)
-        with open(original_path, encoding="utf-8", newline="") as source:
-            code = source.read()
-        changed, has_main = wrap_go_code(code)
+        changed, has_main = wrap_go_code(code, watch_signals=not handles_signals)
         if changed == code:
             continue
         wrapped = wrapped or has_main
@@ -2113,20 +2566,26 @@ def wrap_go_main(go, flags, package, folder, checkout):
     return overlay_path
 
 
-def wrap_go_code(code):
+def wrap_go_code(code, watch_signals=False):
     """Keeps every line where it was, so that line numbers stay right."""
     has_main = any(match["main"] for match in GO_TOKEN.finditer(code))
 
+    imports = GO_IMPORTS
+    wrapper = GO_WRAPPER.replace("\t//watch\n", "")
+    if watch_signals:
+        imports += GO_SIGNAL_IMPORTS
+        wrapper = GO_WRAPPER.replace("//watch", GO_SIGNAL_WATCH)
+
     def replace(match):
         if match["package"] and has_main:
-            return match[0] + GO_IMPORTS
+            return match[0] + imports
         if match["main"]:
             return "func costBlameMain()"
         if match["exit"]:
             return "costBlameExit(os.Exit, "
         return match[0]
     changed = GO_TOKEN.sub(replace, code)
-    return (changed + GO_WRAPPER if has_main else changed), has_main
+    return (changed + wrapper if has_main else changed), has_main
 
 
 def read_pprof(data, reader):
@@ -2763,6 +3222,10 @@ def save_profile(meter, root, destination, history_path, kind, version, script_p
     write_json(destination, {"total": meter.total, "files": files})
     version["missed_peak"] = meter.missed_peak
     save_to_history(history_path, kind, version, meter.total, files, root)
+    if (options.while_command or options.stopped_is_done) and not any(meter.cost_by_line.values()):
+        print("cost-blame: none of the time was on your files. If the program runs your code in "
+              "another process, such as with auto-reload or workers, switch that off.",
+              file=sys.stderr)
     result = summarize(meter, root, files)
     if machine is not None:
         result["dollars_per_second"] = dollars_per_cpu_second(machine) * machine["runs"]
@@ -3584,6 +4047,7 @@ def command_commits(arguments):
     parser.add_argument("--mem", action="store_true", help="also measure memory (Python only, slower)")
     parser.add_argument("--yes", action="store_true", help="do not ask before running")
     add_price_options(parser)
+    add_while_option(parser)
     parser.add_argument("--file", help="draw this file, and measure the commits that changed it "
                                        "(default: draw the most expensive file)")
     parser.add_argument("--keep-script", action="store_true",
@@ -3920,6 +4384,8 @@ def command_for_copy(python, root, scratch, kind, options, command_words):
         command.append("--mem")
     if options.keep_script:
         command.append("--hide-script")
+    if options.while_command:
+        command.append(f"--while={options.while_command}")
     if options.module:
         command.append("-m")
     return command + command_words
@@ -4149,6 +4615,7 @@ def command_compare(arguments):
     parser.add_argument("--yes", action="store_true", help="do not ask before running")
     parser.add_argument("-m", dest="module", action="store_true", help="run a module")
     add_price_options(parser)
+    add_while_option(parser)
     add_json_option(parser)
     parser.add_argument("target")
     parser.add_argument("target_arguments", nargs=argparse.REMAINDER)
@@ -4202,6 +4669,8 @@ def command_compare(arguments):
         if problem is not None:
             fail(f"cannot run {commit[:7]}: {problem}")
         run = [python, os.path.realpath(__file__), "run", "--python-chosen", "--scratch", session]
+        if options.while_command:
+            run.append(f"--while={options.while_command}")
         plans = {
             "before": ([*run, "--copy-of", root, *module_flag, *command_words], start_folder),
             "now": ([*run, *module_flag, options.target, *options.target_arguments], os.getcwd())}
@@ -4245,7 +4714,10 @@ def command_compare(arguments):
               f"{machine['runs']:,.0f} runs on {machine['name']} (estimate).")
     if is_new_script:
         print(f"{script_path} is not in {commit[:7]}, so both used today's copy.")
-    if len(printed["before"]) > 1 or len(printed["now"]) > 1:
+    if options.while_command:
+        same_output = None
+        print("Check yourself that it still answers the same: a server's output is not compared.")
+    elif len(printed["before"]) > 1 or len(printed["now"]) > 1:
         same_output = None
         print("What it prints differs from run to run, so it cannot tell whether that changed.")
     elif printed["before"] == printed["now"]:
@@ -4406,6 +4878,8 @@ Use when code is slow or expensive to run: finds the slow line, and proves that 
    exists, write a small benchmark script and measure that.
    For Python, first ask the user whether they want memory measured too. If so, measure again with
    memory set to true.
+   For a server, pass while: a shell command that sends it realistic requests. It is then started,
+   given that work and stopped.
 2. Improve the most expensive line first. Costs include the library code that a line calls. A line
    under 5% is rarely worth touching.
 3. compare, before telling the user that something got faster. Report its verdict as it is, also
@@ -4427,6 +4901,12 @@ DIRECTORY_SCHEMA = {
                    "Always pass it. Default: the project that is open, if the app says which."}
 TIMEOUT_SCHEMA = {"type": "integer", "minimum": 1, "maximum": 3600, "default": 300,
                   "description": "Stop everything after this many seconds."}
+WHILE_SCHEMA = {
+    "type": "string",
+    "description": "For a server or another program that keeps running: a shell command that gives "
+                   "it work, such as \"curl -s http://localhost:8000/report\". The program is "
+                   "started, this command runs once the program accepts connections, and then "
+                   "the program is stopped. Send enough requests for about a second of work."}
 MCP_TOOLS = [
     {"name": "set_machine", "title": "Remember which machine the code runs on",
      "description": "Saves the user's own answer to which machine their code runs on, for the dollar "
@@ -4441,11 +4921,11 @@ MCP_TOOLS = [
      "description": "Runs a program as it is now, uncommitted edits included, and lists the lines "
                     "that use the most CPU time or memory, and who wrote them. Saves a heatmap page "
                     "for the user. For Python, JavaScript, TypeScript, Go and Rust. A test command such "
-                    "as pytest or npm test works. For Python it also lists lines that wait.",
+                    "as pytest or npm test works, and so do uvicorn app:app, flask run and npm start. For Python it also lists lines that wait.",
      "inputSchema": {
          "type": "object", "required": ["command"], "additionalProperties": False,
          "properties": {
-             "command": COMMAND_SCHEMA, "directory": DIRECTORY_SCHEMA,
+             "command": COMMAND_SCHEMA, "directory": DIRECTORY_SCHEMA, "while": WHILE_SCHEMA,
              "memory": {"type": "boolean", "default": False,
                         "description": "Measure memory instead. Python only, and slower. For a Python "
                                        "program, first ask the user whether they want memory as well "
@@ -4462,7 +4942,7 @@ MCP_TOOLS = [
      "inputSchema": {
          "type": "object", "required": ["command"], "additionalProperties": False,
          "properties": {
-             "command": COMMAND_SCHEMA, "directory": DIRECTORY_SCHEMA,
+             "command": COMMAND_SCHEMA, "directory": DIRECTORY_SCHEMA, "while": WHILE_SCHEMA,
              "commit": {"type": "string", "default": "HEAD",
                         "description": "The commit to compare with."},
              "runs": {"type": "integer", "minimum": FEWEST_RUNS_TO_COMPARE, "maximum": 50, "default": 5,
@@ -4474,7 +4954,7 @@ MCP_TOOLS = [
      "inputSchema": {
          "type": "object", "required": ["command"], "additionalProperties": False,
          "properties": {
-             "command": COMMAND_SCHEMA, "directory": DIRECTORY_SCHEMA,
+             "command": COMMAND_SCHEMA, "directory": DIRECTORY_SCHEMA, "while": WHILE_SCHEMA,
              "commits": {"type": "integer", "minimum": 2, "maximum": VERSIONS_KEPT,
                          "description": f"How many commits to go back. Default: "
                                         f"{COMMITS_BY_DEFAULT}, or the user's own setting."},
@@ -4731,12 +5211,17 @@ class ToolCall:
             raise ToolProblem("Pass directory: the full path of the project to run this in")
         return os.getcwd()
 
+    def while_flags(self):
+        if "while" not in self.arguments:
+            return []
+        return [f"--while={self.arguments['while']}"]
+
     def measure(self, directory):
         flags = ["--mem"] if self.arguments["memory"] else []
         if self.arguments.get("machine"):
             flags.append(f"--machine={self.arguments['machine']}")
-        self.cost_blame(["run", *flags, "--scratch", self.folder, *self.arguments["command"]],
-                      directory)
+        self.cost_blame(["run", *flags, *self.while_flags(), "--scratch", self.folder,
+                         *self.arguments["command"]], directory)
         result_path = os.path.join(self.folder, RESULT_FILE)
         if not os.path.isfile(result_path):
             raise ToolProblem("The program ended before it could be measured.")
@@ -4750,7 +5235,8 @@ class ToolCall:
     def compare(self, directory):
         return self.cost_blame(
             ["compare", "--yes", f"--runs={self.arguments['runs']}",
-             f"--with={self.arguments['commit']}", *self.arguments["command"]], directory)
+             f"--with={self.arguments['commit']}", *self.while_flags(), *self.arguments["command"]],
+            directory)
 
     def commits(self, directory):
         # Not in the user's folder, as nobody asked for a new file there.
@@ -4763,7 +5249,7 @@ class ToolCall:
         keep_flag = ["--keep-script"] if self.arguments["use_current_script"] else []
         count = [str(self.arguments["commits"])] if "commits" in self.arguments else []
         printed = self.cost_blame(
-            ["--commits", *count, "--yes", *keep_flag,
+            ["--commits", *count, "--yes", *keep_flag, *self.while_flags(),
              "--output", os.path.join(cost_folder, "heatmap.html"), *self.arguments["command"]], directory)
         return printed + "\n" + SHOW_THE_HEATMAP
 

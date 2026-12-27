@@ -37,6 +37,9 @@ Do not guess it for them.
    is faster if the answer is `CHEAPER`. If it says that the output changed, find out why.
 4. Run the project's tests.
 
+A server? `git-cost-blame --while "curl -s localhost:8000/report" uvicorn app:app` starts it, runs the command
+in quotes and stops it. Use that in step 2 and 3, with enough requests for a second of work.
+
 Which commit made it slow? `git-cost-blame --commits 5 --yes python app.py`
 
 Add `--json` to any of them for JSON. The program can also be `app.ts`, `node app.js`, `go run .`,

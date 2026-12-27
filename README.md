@@ -205,7 +205,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: cost-blame/cost-blame@v0.2.1
+      - uses: cost-blame/cost-blame@v0.3.0
         with:
           run: python bench.py   # what to measure
           # runs-a-month: 5000000   # with machine: what the change costs a month
@@ -239,7 +239,8 @@ network, a database or a sleep is listed too, apart from CPU time.
 - **Nothing leaves your computer.** No account, no telemetry. [What goes online, and when](docs/guide.md#is-it-safe).
 - **CPU, memory or dollars.** `--mem` shows memory (Python). Dollars are for the machine you chose, from official
   prices for about 1,300 machines. [How that is worked out](docs/guide.md#what-does-a-line-cost-in-dollars).
-- **Not yet:** Windows, GPUs, and programs that never end, such as servers. [All limits](docs/guide.md#what-does-it-not-do-yet).
+- **Servers:** stop with Ctrl-C, or give it the requests: `git cost-blame --while "curl -s localhost:8000" uvicorn app:app`.
+- **Not yet:** Windows, GPUs, and apps in Docker. [All limits](docs/guide.md#what-does-it-not-do-yet).
 
 The [guide](docs/guide.md) has every option, how it works, and how to update or remove it.
 

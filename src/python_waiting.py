@@ -1,3 +1,14 @@
+def is_server_waiting_for_work(frame):
+    """A server with no request to answer is not slow, so that time is not worth reporting.
+
+    True for the servers that come with Python, which Flask and Django use to develop with.
+    """
+    if frame is None or os.path.basename(frame.f_code.co_filename) != "selectors.py":
+        return False
+    caller = frame.f_back
+    return caller is not None and caller.f_code.co_name == "serve_forever"
+
+
 class WaitWatcher:
     """Notes where the main thread waits, for example on a network, a database or a sleep.
 
@@ -27,6 +38,9 @@ class WaitWatcher:
             elapsed, used = now - clock, cpu_now - cpu
             clock, cpu = now, cpu_now
             frame = sys._current_frames().get(self.main_thread)
+            if is_server_waiting_for_work(frame):
+                line = None
+                continue
             frame = self.paths.nearest_frame(frame)
             previous, line = line, None
             if frame is not None and frame.f_lineno:

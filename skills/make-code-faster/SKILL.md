@@ -22,6 +22,10 @@ user to install it from https://github.com/cost-blame/cost-blame.
    For a Python program, first ask the user whether they want memory measured as well as CPU time.
    It takes a second run. If they want both, call `measure` again with `memory` set to true: the
    heatmap then shows both.
+   For a server, or anything else that keeps running, pass the command that starts it, and pass
+   `while`: a shell command that sends it realistic requests, such as
+   `for i in $(seq 100); do curl -sf http://localhost:8000/report > /dev/null; done`. It is started,
+   given that work and stopped. In a terminal: `git cost-blame --while "COMMAND" server.py`.
 2. Call `measure` with that command, and with `directory` set to the full path of the project. If the
    user asks when it became slow, call `commits` instead.
    Each result of `measure` and `commits` ends with the path of a heatmap page. Show it to the user

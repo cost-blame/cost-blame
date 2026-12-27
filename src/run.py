@@ -13,6 +13,9 @@ def measured_run(arguments):
     parser.add_argument("--mem", action="store_true",
                         help="memory held at the peak, instead of CPU time (Python only, slower)")
     add_price_options(parser)
+    add_while_option(parser)
+    # Set by --while: it stops the program itself, so a stopped run is a finished one.
+    parser.add_argument("--stopped-is-done", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("-m", dest="module", action="store_true", help="run a module")
     # Set by --commits: the user's own checkout, which this run must not load code from.
     parser.add_argument("--copy-of", help=argparse.SUPPRESS)
@@ -30,6 +33,9 @@ def measured_run(arguments):
         parser.error("dollars come from CPU time, so they do not work with --mem")
     if options.json:
         run_for_json(options)
+    if options.while_command:
+        run_while(options)
+        sys.exit(0)
     python = None if options.python_chosen else choose_python(options)
     if options.mem and __name__ == "__main__":
         python = python or sys.executable
@@ -73,6 +79,8 @@ def measured_run(arguments):
 
     # Runs even if the script raises or calls sys.exit, which then carry on as normal.
     succeeded = False
+    stopped_by = None
+    catch_stop_requests()
     watcher = None if options.mem or options.copy_of else WaitWatcher(paths)
     if watcher:
         watcher.start()
@@ -84,6 +92,13 @@ def measured_run(arguments):
         else:
             yield functools.partial(runpy.run_path, script, run_name="__main__")
         succeeded = True
+    except KeyboardInterrupt as stop:
+        stopped_by = getattr(stop, "signal_number", signal.SIGINT)
+        succeeded = options.stopped_is_done
+        for signal_number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(signal_number, signal.SIG_IGN)  # so that saving is not cut short
+        if not options.stopped_is_done:
+            print("\ncost-blame: stopped. This is what was measured until then.", file=sys.stderr)
     except SystemExit as exit_request:
         succeeded = exit_request.code in (None, 0)
         raise
@@ -104,6 +119,8 @@ def measured_run(arguments):
                 script_path = None
             save_profile(meter, paths.root, destination, history_path, kind, version, script_path,
                          options, machine)
+    if stopped_by and not options.stopped_is_done:
+        sys.exit(128 + stopped_by)
 
 
 def add_json_option(parser):
@@ -173,6 +190,10 @@ def run_arguments(options):
         arguments.append("--hide-script")
     if options.module:
         arguments.append("-m")
+    if options.while_command:
+        arguments.append(f"--while={options.while_command}")
+    if options.stopped_is_done:
+        arguments.append("--stopped-is-done")
     return [*arguments, options.target, *options.target_arguments]
 
 

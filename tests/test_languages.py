@@ -222,6 +222,26 @@ class OtherLanguagesTest(RepoTest):
         self.assertGreater(self.profile("cpu")["total"], 1.8 * placed)
         self.assertIn("not on a line of your files", result.stderr)
 
+    def test_go_wrapper_watches_for_ctrl_c_only_when_the_program_does_not(self):
+        burn = load_tool()
+        code = "package main\n\nfunc main() {\n}\n"
+        watching, _has_main = burn.wrap_go_code(code, watch_signals=True)
+        not_watching, _has_main = burn.wrap_go_code(code, watch_signals=False)
+        self.assertIn("costBlameSignal.Notify", watching)
+        self.assertNotIn("costBlameSignal", not_watching)
+        self.assertNotIn("//watch", not_watching)
+
+    @needs("go")
+    def test_go_server_is_measured_when_it_is_stopped(self):
+        self.write("go.mod", "module shop\n\ngo 1.21\n")
+        self.write("main.go", (
+            "package main\n\nimport \"time\"\n\nfunc main() {\n\tsum := 0\n"
+            "\tfor n := 0; n < 600_000_000; n++ {\n\t\tsum += n % 7\n\t}\n"
+            "\tprintln(sum)\n\ttime.Sleep(time.Hour)\n}\n"))
+        result = self.burn("--while", "sleep 2", "go", "run", ".")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreater(sum(self.lines_of("main.go").values()), 0)
+
     @needs("go")
     def test_go_benchmarks_need_a_fixed_amount_of_work(self):
         self.write("go.mod", "module example.com/shop\n\ngo 1.21\n")

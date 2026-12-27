@@ -1,0 +1,140 @@
+"""Programs that keep running, and programs with several threads."""
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+from tests.helpers import TOOL, RepoTest, load_tool
+
+SERVER = """import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        total = 0
+        for n in range(1_000_000):
+            total += n * n
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, *arguments):
+        pass
+
+
+kind = ThreadingHTTPServer if "threads" in sys.argv else HTTPServer
+kind(("127.0.0.1", PORT), Handler).serve_forever()
+"""
+
+
+def free_port():
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        return listener.getsockname()[1]
+
+
+class ServersTest(RepoTest):
+    def setUp(self):
+        super().setUp()
+        self.port = free_port()
+        self.write("server.py", SERVER.replace("PORT", str(self.port)))
+        fetch = f"urllib.request.urlopen('http://127.0.0.1:{self.port}/').read()"
+        self.load = (f'"{sys.executable}" -c "import urllib.request; '
+                     f'[{fetch} for _ in range(8)]"')
+
+    def handler_share(self):
+        """How much of the measured time is on the three lines that do the work."""
+        profile = self.profile("cpu")
+        lines = profile["files"]["server.py"]["lines"]
+        work = sum(lines.get(number, 0) for number in ("7", "8", "9"))
+        return work / profile["total"]
+
+    def test_while_runs_the_work_and_stops_the_server(self):
+        finished = self.burn("--while", self.load, "server.py")
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        self.assertGreater(self.handler_share(), 0.6, finished.stderr)
+
+    def test_work_done_in_other_threads_is_billed_to_its_lines(self):
+        finished = self.burn("--while", self.load, "server.py", "threads")
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        self.assertGreater(self.handler_share(), 0.6, finished.stderr)
+
+    def test_a_stopped_server_still_reports(self):
+        for stop, exit_code in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
+            server = subprocess.Popen(
+                [sys.executable, TOOL, "server.py"], cwd=self.folder.name,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                # Tests run in the background have Ctrl-C switched off, which the server would copy.
+                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+            self.addCleanup(server.kill)
+            subprocess.run(self.load_once_it_listens(), shell=True, check=True)
+            server.send_signal(stop)
+            _printed, report = server.communicate(timeout=60)
+            self.assertEqual(server.returncode, exit_code, report)
+            self.assertIn("server.py:9", report)
+            self.assertNotIn("Traceback", report)
+
+    def load_once_it_listens(self):
+        for _attempt in range(200):
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=1).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+        return self.load
+
+    def test_while_says_when_the_work_fails(self):
+        finished = self.burn("--while", "false", "server.py")
+        self.assertEqual(finished.returncode, 1)
+        self.assertIn("the --while command failed", finished.stderr)
+
+    def test_while_refuses_a_port_that_is_taken(self):
+        with socket.socket() as other_program:
+            other_program.bind(("127.0.0.1", self.port))
+            other_program.listen()
+            finished = self.burn("--while", self.load, "server.py")
+        self.assertEqual(finished.returncode, 1)
+        self.assertIn("already listening", finished.stderr)
+
+    def test_while_with_compare(self):
+        with open(os.path.join(self.folder.name, "server.py")) as source:
+            slower = source.read()
+        self.write("server.py", slower.replace("1_000_000", "200_000"), commit=False)
+        finished = self.burn("compare", "--yes", "--while", self.load, "server.py")
+        self.assertIn("CHEAPER", finished.stdout, finished.stderr)
+        self.assertIn("output is not compared", finished.stdout)
+
+    def test_waits_for_a_slow_start_when_the_work_hides_the_port(self):
+        self.write("slow.py", "import time\ntime.sleep(2)\nimport server\n")
+        self.write("load.py", (
+            "import urllib.request\n"
+            f"urllib.request.urlopen('http://127.0.0.1:{self.port}/').read()\n"))
+        finished = self.burn("--while", f'"{sys.executable}" load.py', "slow.py")
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+
+    def test_typed_server_commands_run_in_the_measured_process(self):
+        # A stand-in with the name of the real one, which the tests do not need installed.
+        self.write("uvicorn.py", "import sys\nprint('started with', sys.argv[1:])\n")
+        finished = self.burn("uvicorn", "shop:app", "--reload")
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        self.assertIn("started with ['shop:app']", finished.stdout)
+        self.assertIn("auto-reload is off", finished.stderr)
+
+    def test_says_why_worker_servers_cannot_be_measured(self):
+        finished = self.burn("gunicorn", "shop:app")
+        self.assertEqual(finished.returncode, 1)
+        self.assertIn("worker processes", finished.stderr)
+
+    def test_watching_is_left_out_of_node_commands(self):
+        burn = load_tool()
+        kept = burn.without_watching(["--watch", "--watch-path=src", "app.js", "--watch"])
+        self.assertEqual(kept, ["app.js", "--watch"])
+
+    def test_the_work_uses_the_projects_own_python(self):
+        os.makedirs(os.path.join(self.folder.name, ".venv", "bin"))
+        os.symlink(sys.executable, os.path.join(self.folder.name, ".venv", "bin", "python"))
+        finished = self.burn("--while", "command -v python", "server.py")
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        self.assertIn(".venv/bin/python", finished.stderr)

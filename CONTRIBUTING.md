@@ -15,7 +15,8 @@ python3 -m unittest -v    # tests for a language are skipped if it is not instal
 | In `src/` | What it does |
 |---|---|
 | `run.py`, `commands.py` | One measured run, and understanding what was typed (`pytest`, `npm test`) |
-| `python_cpu.py`, `python_waiting.py`, `python_memory.py` | Measuring Python |
+| `python_cpu.py`, `python_threads.py`, `python_waiting.py`, `python_memory.py` | Measuring Python |
+| `servers.py` | Ctrl-C and `--while`, for programs that keep running |
 | `javascript.py`, `go.py`, `rust.py`, `other_languages.py` | Measuring the other languages |
 | `report.py`, `machines.py`, `prices.py` | Results, and turning time into dollars |
 | `heatmap.py`, `page/`, `terminal.py` | The heatmap, as a web page and in the terminal |

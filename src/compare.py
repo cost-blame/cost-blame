@@ -9,6 +9,7 @@ def command_compare(arguments):
     parser.add_argument("--yes", action="store_true", help="do not ask before running")
     parser.add_argument("-m", dest="module", action="store_true", help="run a module")
     add_price_options(parser)
+    add_while_option(parser)
     add_json_option(parser)
     parser.add_argument("target")
     parser.add_argument("target_arguments", nargs=argparse.REMAINDER)
@@ -62,6 +63,8 @@ def command_compare(arguments):
         if problem is not None:
             fail(f"cannot run {commit[:7]}: {problem}")
         run = [python, os.path.realpath(__file__), "run", "--python-chosen", "--scratch", session]
+        if options.while_command:
+            run.append(f"--while={options.while_command}")
         plans = {
             "before": ([*run, "--copy-of", root, *module_flag, *command_words], start_folder),
             "now": ([*run, *module_flag, options.target, *options.target_arguments], os.getcwd())}
@@ -105,7 +108,10 @@ def command_compare(arguments):
               f"{machine['runs']:,.0f} runs on {machine['name']} (estimate).")
     if is_new_script:
         print(f"{script_path} is not in {commit[:7]}, so both used today's copy.")
-    if len(printed["before"]) > 1 or len(printed["now"]) > 1:
+    if options.while_command:
+        same_output = None
+        print("Check yourself that it still answers the same: a server's output is not compared.")
+    elif len(printed["before"]) > 1 or len(printed["now"]) > 1:
         same_output = None
         print("What it prints differs from run to run, so it cannot tell whether that changed.")
     elif printed["before"] == printed["now"]:

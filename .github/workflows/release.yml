@@ -1,4 +1,4 @@
-# Publishes a version when its tag is pushed: git tag v0.2.1 && git push origin v0.2.1
+# Publishes a version when its tag is pushed: git tag v0.3.0 && git push origin v0.3.0
 # RELEASING.md lists what has to be set up once.
 name: release
 on:

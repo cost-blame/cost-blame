@@ -15,10 +15,10 @@ PARTS = [
     "memray_pins.py",       # the memory profiler's version, written by tools/update_memray.py
     "prices.py",            # what machines cost, written by prices/update.py
     "common.py",            # git, files and the project's history
-    "python_cpu.py",        # Python: CPU time per line
+    "python_cpu.py", "python_threads.py",        # Python: CPU time per line
     "python_waiting.py",    # Python: time spent waiting
     "python_memory.py",     # Python: memory per line
-    "run.py",               # one measured run
+    "run.py", "servers.py",               # one measured run
     "commands.py",          # what people type: python, pytest, npm test
     "other_languages.py",   # shared by the three below
     "javascript.py",        # JavaScript and TypeScript

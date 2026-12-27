@@ -6,6 +6,8 @@ Use when code is slow or expensive to run: finds the slow line, and proves that 
    exists, write a small benchmark script and measure that.
    For Python, first ask the user whether they want memory measured too. If so, measure again with
    memory set to true.
+   For a server, pass while: a shell command that sends it realistic requests. It is then started,
+   given that work and stopped.
 2. Improve the most expensive line first. Costs include the library code that a line calls. A line
    under 5% is rarely worth touching.
 3. compare, before telling the user that something got faster. Report its verdict as it is, also
@@ -27,6 +29,12 @@ DIRECTORY_SCHEMA = {
                    "Always pass it. Default: the project that is open, if the app says which."}
 TIMEOUT_SCHEMA = {"type": "integer", "minimum": 1, "maximum": 3600, "default": 300,
                   "description": "Stop everything after this many seconds."}
+WHILE_SCHEMA = {
+    "type": "string",
+    "description": "For a server or another program that keeps running: a shell command that gives "
+                   "it work, such as \"curl -s http://localhost:8000/report\". The program is "
+                   "started, this command runs once the program accepts connections, and then "
+                   "the program is stopped. Send enough requests for about a second of work."}
 MCP_TOOLS = [
     {"name": "set_machine", "title": "Remember which machine the code runs on",
      "description": "Saves the user's own answer to which machine their code runs on, for the dollar "
@@ -41,11 +49,11 @@ MCP_TOOLS = [
      "description": "Runs a program as it is now, uncommitted edits included, and lists the lines "
                     "that use the most CPU time or memory, and who wrote them. Saves a heatmap page "
                     "for the user. For Python, JavaScript, TypeScript, Go and Rust. A test command such "
-                    "as pytest or npm test works. For Python it also lists lines that wait.",
+                    "as pytest or npm test works, and so do uvicorn app:app, flask run and npm start. For Python it also lists lines that wait.",
      "inputSchema": {
          "type": "object", "required": ["command"], "additionalProperties": False,
          "properties": {
-             "command": COMMAND_SCHEMA, "directory": DIRECTORY_SCHEMA,
+             "command": COMMAND_SCHEMA, "directory": DIRECTORY_SCHEMA, "while": WHILE_SCHEMA,
              "memory": {"type": "boolean", "default": False,
                         "description": "Measure memory instead. Python only, and slower. For a Python "
                                        "program, first ask the user whether they want memory as well "
@@ -62,7 +70,7 @@ MCP_TOOLS = [
      "inputSchema": {
          "type": "object", "required": ["command"], "additionalProperties": False,
          "properties": {
-             "command": COMMAND_SCHEMA, "directory": DIRECTORY_SCHEMA,
+             "command": COMMAND_SCHEMA, "directory": DIRECTORY_SCHEMA, "while": WHILE_SCHEMA,
              "commit": {"type": "string", "default": "HEAD",
                         "description": "The commit to compare with."},
              "runs": {"type": "integer", "minimum": FEWEST_RUNS_TO_COMPARE, "maximum": 50, "default": 5,
@@ -74,7 +82,7 @@ MCP_TOOLS = [
      "inputSchema": {
          "type": "object", "required": ["command"], "additionalProperties": False,
          "properties": {
-             "command": COMMAND_SCHEMA, "directory": DIRECTORY_SCHEMA,
+             "command": COMMAND_SCHEMA, "directory": DIRECTORY_SCHEMA, "while": WHILE_SCHEMA,
              "commits": {"type": "integer", "minimum": 2, "maximum": VERSIONS_KEPT,
                          "description": f"How many commits to go back. Default: "
                                         f"{COMMITS_BY_DEFAULT}, or the user's own setting."},
@@ -331,12 +339,17 @@ class ToolCall:
             raise ToolProblem("Pass directory: the full path of the project to run this in")
         return os.getcwd()
 
+    def while_flags(self):
+        if "while" not in self.arguments:
+            return []
+        return [f"--while={self.arguments['while']}"]
+
     def measure(self, directory):
         flags = ["--mem"] if self.arguments["memory"] else []
         if self.arguments.get("machine"):
             flags.append(f"--machine={self.arguments['machine']}")
-        self.cost_blame(["run", *flags, "--scratch", self.folder, *self.arguments["command"]],
-                      directory)
+        self.cost_blame(["run", *flags, *self.while_flags(), "--scratch", self.folder,
+                         *self.arguments["command"]], directory)
         result_path = os.path.join(self.folder, RESULT_FILE)
         if not os.path.isfile(result_path):
             raise ToolProblem("The program ended before it could be measured.")
@@ -350,7 +363,8 @@ class ToolCall:
     def compare(self, directory):
         return self.cost_blame(
             ["compare", "--yes", f"--runs={self.arguments['runs']}",
-             f"--with={self.arguments['commit']}", *self.arguments["command"]], directory)
+             f"--with={self.arguments['commit']}", *self.while_flags(), *self.arguments["command"]],
+            directory)
 
     def commits(self, directory):
         # Not in the user's folder, as nobody asked for a new file there.
@@ -363,7 +377,7 @@ class ToolCall:
         keep_flag = ["--keep-script"] if self.arguments["use_current_script"] else []
         count = [str(self.arguments["commits"])] if "commits" in self.arguments else []
         printed = self.cost_blame(
-            ["--commits", *count, "--yes", *keep_flag,
+            ["--commits", *count, "--yes", *keep_flag, *self.while_flags(),
              "--output", os.path.join(cost_folder, "heatmap.html"), *self.arguments["command"]], directory)
         return printed + "\n" + SHOW_THE_HEATMAP
 

@@ -16,6 +16,10 @@ def save_profile(meter, root, destination, history_path, kind, version, script_p
     write_json(destination, {"total": meter.total, "files": files})
     version["missed_peak"] = meter.missed_peak
     save_to_history(history_path, kind, version, meter.total, files, root)
+    if (options.while_command or options.stopped_is_done) and not any(meter.cost_by_line.values()):
+        print("cost-blame: none of the time was on your files. If the program runs your code in "
+              "another process, such as with auto-reload or workers, switch that off.",
+              file=sys.stderr)
     result = summarize(meter, root, files)
     if machine is not None:
         result["dollars_per_second"] = dollars_per_cpu_second(machine) * machine["runs"]

@@ -3,6 +3,7 @@
 The [README](../README.md) shows how to start. Everything else is here.
 
 - [Options](#options)
+- [Servers](#servers)
 - [Dollars](#what-does-a-line-cost-in-dollars)
 - [Is it safe?](#is-it-safe)
 - [How accurate is it?](#how-accurate-is-it)
@@ -69,6 +70,34 @@ Prices are stored in cost-blame, with the date they were read, so it does not go
 `git cost-blame pytest`, `python -m unittest` and `npm test` work as typed. For `npm test`, cost-blame runs
 the script from `package.json` if it is one command (`node --test`, Jest, Vitest or Mocha), in one process,
 so that everything is measured. A script with several steps is not guessed at: give it the step to measure.
+
+## Servers
+
+Start your server the way you usually do, use it, and press Ctrl-C:
+
+```sh
+git cost-blame uvicorn shop:app
+```
+
+To get the same work every time, give it the command that sends it:
+
+```sh
+git cost-blame --while "curl -s localhost:8000/report" uvicorn shop:app
+git cost-blame --while "python load.py" python manage.py runserver
+git cost-blame compare --while "k6 run load.js" npm start
+```
+
+The pull request check takes it in `run`: `run: --while "python load.py" uvicorn shop:app`.
+
+cost-blame starts the server, waits until it accepts connections, runs your command, and stops the server.
+What the command itself uses is not counted. It runs with your project's `.venv`, if there is one. `compare` and `--commits` take `--while` too. A server's output
+is not compared, so check that it still answers correctly. One request is often too short to measure: send
+enough for a second of work. The dollar figures are then for running the whole command a million times.
+
+It works with what you type during development: `uvicorn`, `flask run`, `fastapi`, `manage.py runserver`,
+`npm start`, `npm run dev`, `node`, `go run` and `cargo run`. Auto-reload is switched off while measuring,
+because it runs your code in a second process. Gunicorn and other servers with worker processes cannot be
+measured: start the app with one process instead.
 
 ## Waiting
 
@@ -143,15 +172,17 @@ The reason is printed next to it. The usual ones:
 
 ## What does it not do yet?
 
-- Windows, GPUs, and programs that never end, such as servers. Call the code from a benchmark.
-- Programs that yours starts. They count toward the total, but not on a line. Neither do Python's
-  other threads: their time goes to the line the main thread was on.
+- Windows and GPUs.
+- A server or app in Docker or on another computer. Start it directly on this one.
+- Programs that yours starts, such as worker processes. In Python they are not counted. In the other
+  languages they count toward the total, but not on a line.
 - In web servers and clients, much of the time is Node's own work between your lines, and shows as
   "Elsewhere". In our got benchmark that was 75%.
 - TypeScript runs directly on Node 22.18 or later, or with `node --import=tsx/esm`. Compiled TypeScript needs source maps. `.tsx` needs
   a build.
 - Go takes 100 samples a second, so give it a second or more of work. Nothing is measured if the
-  program ends with `log.Fatal`, a panic or Ctrl-C, or makes a CPU profile itself.
+  program ends with `log.Fatal` or a panic, or makes a CPU profile itself. A Go server that handles Ctrl-C
+  itself is measured if it then ends by returning from `main` or calling `os.Exit` in it.
 - Rust programs linked statically cannot be measured. Very short threads are partly "Elsewhere".
   On Linux, a read with a timeout can now and then fail with "Interrupted" while it is measured.
   `git cost-blame` keeps its build in `.git/cost-blame/cargo-target`, which you can delete at any time.

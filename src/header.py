@@ -4,6 +4,7 @@
   git cost-blame app.py                  the most expensive lines
   git cost-blame --commits 5 app.py      heatmap across the last 5 commits
   git cost-blame compare app.py          compare your edit with the last commit
+  git cost-blame uvicorn app:app         a server: use it, then press Ctrl-C
   git cost-blame machine                 choose the machine for dollar estimates
   git cost-blame setup                   add it to your coding agents
 
@@ -12,6 +13,7 @@ Runs your program for real. Also: app.ts, app.js, go run ., go test, cargo run.
 Options go before the program:
   --machine m7i.large              dollars on that machine, just this once
   --mem                            memory instead of CPU time (Python only, slower)
+  --while "COMMAND"                for a server: run COMMAND while it runs, then stop it
   --json                           the result as JSON, for scripts and agents
 
 Guide and issues: https://github.com/cost-blame/cost-blame
@@ -36,6 +38,7 @@ import runpy
 import shlex
 import shutil
 import signal
+import socket
 import statistics
 import subprocess
 import sys
@@ -50,7 +53,7 @@ import warnings
 import zipfile
 from collections import defaultdict
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 MCP_SERVER_INFO = {"name": "cost-blame", "version": VERSION}
 GITHUB_REPO = "cost-blame/cost-blame"
 SAMPLE_SECONDS = 0.005
@@ -120,6 +123,9 @@ RAMPS_256 = {
     "mem": [53, 54, 55, 91, 127, 133, 168, 167, 173, 209, 215, 221, 226],
     "dollars": [22, 28, 34, 70, 106, 148, 142, 178, 214, 208, 202, 160, 196],
 }
+THREAD_SAMPLE_SECONDS = 0.005
+# A timing of another thread that runs this much CPU time has met one long call, so it ends.
+MOST_CPU_WHILE_TIMING_NANOSECONDS = 100_000_000
 CELL_WIDTH = 10
 NARROWEST_CODE = 20
 SHORT_GO_RUN = 0.5  # seconds: fewer than 50 samples

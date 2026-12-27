@@ -71,9 +71,22 @@ V8_INLINED_CALL = re.compile(r"F(-?\d+)O(-?\d+)(?:I(\d+))?")
 V8_ESCAPE = re.compile(r"\\x([0-9A-Fa-f]{2})|\\u([0-9A-Fa-f]{4})|\\(.)")
 
 
+def without_watching(arguments):
+    """`node --watch app.js` runs app.js in a second process, which is not measured."""
+    kept = []
+    for position, argument in enumerate(arguments):
+        if argument.endswith(JAVASCRIPT_ENDINGS) and not argument.startswith("-"):
+            return kept + arguments[position:]  # the rest belongs to the program
+        if argument != "--watch" and not argument.startswith(("--watch-path", "--watch-preserve")):
+            kept.append(argument)
+    return kept
+
+
 def measure_node(target, arguments, reader, folder):
     if target != "node":
         arguments = [target, *arguments]
+    else:
+        arguments = without_watching(arguments)
     hook_path = os.path.join(folder, "hook.cjs")
     with open(hook_path, "w") as hook:
         hook.write(NODE_HOOK)

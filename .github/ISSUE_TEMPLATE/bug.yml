@@ -11,5 +11,5 @@ body:
   - type: input
     attributes:
       label: Versions
-      placeholder: cost-blame 0.2.1, Python 3.13, Node 24, macOS 26
+      placeholder: cost-blame 0.3.0, Python 3.13, Node 24, macOS 26
     validations: { required: true }

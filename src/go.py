@@ -8,7 +8,8 @@ GO_TOKEN = re.compile(
     r"//[^\n]*|/\*.*?\*/|`[^`]*`|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'"
     r"|(?P<package>\bpackage\s+main\b)"
     r"|(?P<main>^func\s+main\s*\(\s*\))"
-    r"|(?P<exit>(?<![\w.])os\.Exit\()", re.DOTALL | re.MULTILINE)
+    r"|(?P<exit>(?<![\w.])os\.Exit\()"
+    r"|(?P<signals>\bsignal\.Notify(?:Context)?\()", re.DOTALL | re.MULTILINE)
 GO_IMPORTS = '; import (costBlameOS "os"; costBlamePprof "runtime/pprof"; costBlameSync "sync")'
 GO_WRAPPER = """
 
@@ -38,9 +39,22 @@ func main() {
 		panic(err)
 	}
 	defer costBlameStop()
+	//watch
 	costBlameMain()
 }
 """
+
+
+# For a program that does not handle Ctrl-C itself, such as most servers. It would end on the spot,
+# before the profile is written.
+GO_SIGNAL_IMPORTS = '; import (costBlameSignal "os/signal"; costBlameSyscall "syscall")'
+GO_SIGNAL_WATCH = """signals := make(chan costBlameOS.Signal, 1)
+	costBlameSignal.Notify(signals, costBlameOS.Interrupt, costBlameSyscall.SIGTERM)
+	go func() {
+		received := <-signals
+		costBlameStop()
+		costBlameOS.Exit(128 + int(received.(costBlameSyscall.Signal)))
+	}()"""
 
 
 def measure_go(target, arguments, reader, folder):
@@ -79,7 +93,8 @@ def measure_go(target, arguments, reader, folder):
         if exit_code != 0:
             print("cost-blame: nothing was measured, because the program ended early",
                   file=sys.stderr)
-            sys.exit(exit_code)
+            # 130 and 143 mean "stopped as asked", so with nothing measured they would mislead.
+            sys.exit(1 if exit_code in (130, 143) else exit_code)
         fail("the program ended without finishing its profile. It may have called os.Exit "
              "or log.Fatal outside its main package.")
     with open(profile, "rb") as source:
@@ -138,13 +153,17 @@ def wrap_go_main(go, flags, package, folder, checkout):
         fail(f"{package[0]} is not a program: its package is not main")
     if checkout:
         refuse_files_from(checkout, [os.path.join(details["Dir"], "main.go")])
+    sources = {}
+    for name in [*(details.get("GoFiles") or []), *(details.get("CgoFiles") or [])]:
+        with open(os.path.join(details["Dir"], name), encoding="utf-8", newline="") as source:
+            sources[name] = source.read()
+    handles_signals = any(
+        match["signals"] for code in sources.values() for match in GO_TOKEN.finditer(code))
     replacements = {}
     wrapped = False
-    for name in [*(details.get("GoFiles") or []), *(details.get("CgoFiles") or [])]:
+    for name, code in sources.items():
         original_path = os.path.join(details["Dir"], name)
-        with open(original_path, encoding="utf-8", newline="") as source:
-            code = source.read()
-        changed, has_main = wrap_go_code(code)
+        changed, has_main = wrap_go_code(code, watch_signals=not handles_signals)
         if changed == code:
             continue
         wrapped = wrapped or has_main
@@ -159,20 +178,26 @@ def wrap_go_main(go, flags, package, folder, checkout):
     return overlay_path
 
 
-def wrap_go_code(code):
+def wrap_go_code(code, watch_signals=False):
     """Keeps every line where it was, so that line numbers stay right."""
     has_main = any(match["main"] for match in GO_TOKEN.finditer(code))
 
+    imports = GO_IMPORTS
+    wrapper = GO_WRAPPER.replace("\t//watch\n", "")
+    if watch_signals:
+        imports += GO_SIGNAL_IMPORTS
+        wrapper = GO_WRAPPER.replace("//watch", GO_SIGNAL_WATCH)
+
     def replace(match):
         if match["package"] and has_main:
-            return match[0] + GO_IMPORTS
+            return match[0] + imports
         if match["main"]:
             return "func costBlameMain()"
         if match["exit"]:
             return "costBlameExit(os.Exit, "
         return match[0]
     changed = GO_TOKEN.sub(replace, code)
-    return (changed + GO_WRAPPER if has_main else changed), has_main
+    return (changed + wrapper if has_main else changed), has_main
 
 
 def read_pprof(data, reader):

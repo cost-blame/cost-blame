@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0 (2026-12-27)
+
+- Servers: stop one with Ctrl-C and get what was measured, or let `--while "COMMAND"` start it, send it
+  work and stop it. It works with `compare` and `--commits`, and agents have it too.
+- `uvicorn`, `flask run`, `fastapi`, `npm run dev` and `manage.py runserver` work as typed, with
+  auto-reload off while measuring.
+- Python work done in other threads is billed to its own lines.
+
 ## 0.2.1 (2026-12-27)
 
 - Cost per line for Python, JavaScript, TypeScript, Go and Rust.
