@@ -8,7 +8,7 @@ import time
 
 from tests.helpers import TOOL, RepoTest, load_tool
 
-SERVER = """import sys
+SERVER = """import socket, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 
 
@@ -24,6 +24,8 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+# Python's web server looks up this computer's name as it starts. On GitHub's Macs that takes half a minute.
+socket.getfqdn = lambda name="": name
 kind = ThreadingHTTPServer if "threads" in sys.argv else HTTPServer
 kind(("127.0.0.1", PORT), Handler).serve_forever()
 """
