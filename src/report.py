@@ -42,6 +42,7 @@ def save_profile(meter, root, destination, history_path, kind, version, script_p
               "another process, such as with auto-reload or workers, switch that off.",
               file=sys.stderr)
     result = summarize(meter, root, files)
+    add_where_else(result, meter, root)
     if startup is not None:
         result["startup"] = startup_report(root, *startup)
     if machine is not None:
@@ -63,6 +64,30 @@ def save_profile(meter, root, destination, history_path, kind, version, script_p
         return
     use_color = wants_color(sys.stderr)
     print("\n" + "\n".join(run_report(result, LINES_AFTER_RUN, use_color)), file=sys.stderr)
+
+
+def add_where_else(result, meter, root):
+    """For Python: the libraries behind the time on no line, and a server's busiest functions."""
+    sampled_total = getattr(meter, "sampled_total", 0)
+    if not sampled_total:
+        return
+    libraries = sorted(meter.seconds_by_library.items(), key=lambda item: -item[1])
+    result["libraries"] = [{"name": name, "share": round(seconds / sampled_total, 4)}
+                           for name, seconds in libraries[:3] if seconds >= 0.02 * sampled_total]
+    if not getattr(meter, "is_server_run", False):
+        return
+    handlers = []
+    ordered = sorted(meter.seconds_by_handler.items(), key=lambda item: -item[1])
+    for (path, number, name), seconds in ordered[:LINES_AFTER_COMPARE]:
+        full_path = os.path.join(root, path)
+        if seconds < 0.02 * sampled_total or not os.path.isfile(full_path):
+            continue
+        with open(full_path, encoding="utf-8", errors="replace") as source:
+            code_lines = split_lines(source.read())
+        code = code_lines[number - 1].strip() if 0 < number <= len(code_lines) else ""
+        handlers.append({"path": path, "line": number, "function": name,
+                         "share": round(seconds / sampled_total, 4), "code": code})
+    result["handlers"] = handlers
 
 
 def startup_report(root, total, cost_by_line):
@@ -150,6 +175,11 @@ def run_report(result, limit, use_color=False):
     else:
         heading = f"cost-blame: {total} of CPU time"
     rows = [heading, *line_report(result, limit, use_color)]
+    if result.get("handlers"):
+        rows += ["", "Which of your functions the work was for:"]
+        for handler in result["handlers"]:
+            rows.append(f"  {handler['share']:>4.0%}  {printable(handler['path'])}:{handler['line']}  "
+                        f"{printable(handler['function'])}()  {printable(handler['code'])[:80]}")
     if result["unit"] == "seconds" and result["total"] < SHORT_RUN and not result["is_rough"]:
         rows.append("  This was a short run, so small lines are uncertain. Give it more work.")
     if "price_note" in result:
@@ -213,9 +243,13 @@ def line_report(result, limit, use_color=False):
         texts.append(f" {heat} {who}{place:<{widths[3]}}  {code}")
     elsewhere = result["total"] - result["placed"]
     if elsewhere > 0.05 * total:
+        what = "not on a line of your files, such as starting up or clearing memory"
+        if result.get("libraries"):
+            named = ", ".join(f"{printable(library['name'])} {library['share']:.0%}"
+                              for library in result["libraries"])
+            what = f"not on a line of your files. Libraries seen there: {named}"
         texts.append(f"  {format_cost(elsewhere * rate, unit):>{widths[0]}}  "
-                     f"{elsewhere / total:>{widths[1]}.0%}  not on a line of your files, such as "
-                     "starting up or clearing memory")
+                     f"{elsewhere / total:>{widths[1]}.0%}  {what}")
     if result.get("is_rough"):
         texts.append("  Go counts in steps of 10 ms, so this run was too short for exact lines. Give it "
                      "a second or more of work.")

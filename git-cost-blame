@@ -129,7 +129,7 @@ RAMPS_256 = {
     "mem": [53, 54, 55, 91, 127, 133, 168, 167, 173, 209, 215, 221, 226],
     "dollars": [22, 28, 34, 70, 106, 148, 142, 178, 214, 208, 202, 160, 196],
 }
-THREAD_SAMPLE_SECONDS = 0.005
+THREAD_SAMPLE_SECONDS = 0.001  # short, or a quick request is over before it is seen
 THREAD_SWITCH_SECONDS = 0.0001  # how long a thread keeps its turn while being measured
 CELL_WIDTH = 10
 NARROWEST_CODE = 20
@@ -694,6 +694,21 @@ class LineTimer:
         return max(0.0, (timed_nanoseconds - normal_nanoseconds) / max(1, self.lines_timed))
 
 
+def library_of(filename):
+    """The library or part of Python a file belongs to, such as "starlette" or "json"."""
+    parts = filename.replace("\\", "/").split("/")
+    for marker in ("site-packages", "dist-packages"):
+        if marker in parts:
+            name = parts[parts.index(marker) + 1]
+            break
+    else:
+        folders = [number for number, part in enumerate(parts) if re.fullmatch(r"python3\.\d+t?", part)]
+        if not folders or folders[-1] + 1 >= len(parts):
+            return None
+        name = parts[folders[-1] + 1]
+    return name[:-len(".py")] if name.endswith(".py") else name
+
+
 class CpuMeter:
     """Samples the CPU time used. Library time is billed to the repo line that called it."""
 
@@ -705,6 +720,11 @@ class CpuMeter:
         self.cost_by_line = defaultdict(float)
         self.total = 0.0
         self.sampled_seconds = 0.0
+        # For samples with none of your lines in them: which library was running.
+        self.seconds_by_library = defaultdict(float)
+        # For each function of yours that a library or framework called: the samples under it.
+        self.seconds_by_handler = defaultdict(float)
+        self.sampled_total = 0.0
         self.shares_by_first_line = {}  # how loops split their cost, by where a sample landed
         self.line_timer = LineTimer(paths, self._split_between_lines)
         self.threads = ThreadSampler(paths, self)
@@ -716,6 +736,10 @@ class CpuMeter:
         if self.startup is None:
             used = (cpu_nanoseconds() - self.process_time_at_start) / 1e9
             self.startup = (used, dict(self.cost_by_line))
+            # What follows is the server's work, so starting up is not part of these.
+            self.seconds_by_library.clear()
+            self.seconds_by_handler.clear()
+            self.sampled_total = 0.0
 
     def _watch_for_listening(self):
         """Notes the moment a server begins to listen.
@@ -762,6 +786,7 @@ class CpuMeter:
         self.last_cpu_time = now
         self.total += elapsed
         repo_frame = self.paths.nearest_frame(frame)
+        self.note_sample(frame, repo_frame, elapsed)
         if repo_frame is None:
             return
         if sys.gettrace() is not None:
@@ -775,6 +800,25 @@ class CpuMeter:
             wanted_nanoseconds = int(3 * elapsed * 1e9)
         clock = time.thread_time_ns if self.uses_thread_clock else None
         self.line_timer.start(repo_frame, wanted_nanoseconds, clock=clock)
+
+    def note_sample(self, frame, repo_frame, seconds):
+        """Notes which library ran, or which of your functions the work was for."""
+        self.sampled_total += seconds
+        if repo_frame is None:
+            library = library_of(frame.f_code.co_filename)
+            if library is not None:
+                self.seconds_by_library[library] += seconds
+            return
+        handler = None
+        while repo_frame is not None:
+            code = repo_frame.f_code
+            if code.co_name != "<module>" and self.paths.lookup(code.co_filename) is not None:
+                handler = code  # the outermost one wins
+            repo_frame = repo_frame.f_back
+        if handler is not None:
+            # A function's first line is its decorator, which is where a route is written.
+            path = self.paths.lookup(handler.co_filename)
+            self.seconds_by_handler[(path, handler.co_firstlineno, handler.co_name)] += seconds
 
     def _note_if_listening(self):
         # For servers that listen without Python's own sockets, such as uvicorn with uvloop.
@@ -931,6 +975,7 @@ class ThreadSampler:
         self.cpu_used[ident] = used
         self.meter.total += seconds
         repo_frame = self.paths.nearest_frame(frame)
+        self.meter.note_sample(frame, repo_frame, seconds)
         if repo_frame is not None:
             self.meter._charge(line_of(repo_frame), seconds)
 def is_server_waiting_for_work(frame):
@@ -1434,6 +1479,9 @@ def result_for_json(result, limit=MOST_LINES_REPORTED):
         answer["note"] = result["note"]
     if "startup" in result:
         answer["startup"] = result["startup"]
+    for name in ("libraries", "handlers"):
+        if result.get(name):
+            answer[name] = result[name]
     if "waiting" in result:
         answer["waiting"] = result["waiting"]
     if "page" in result:
@@ -3737,6 +3785,7 @@ def save_profile(meter, root, destination, history_path, kind, version, script_p
               "another process, such as with auto-reload or workers, switch that off.",
               file=sys.stderr)
     result = summarize(meter, root, files)
+    add_where_else(result, meter, root)
     if startup is not None:
         result["startup"] = startup_report(root, *startup)
     if machine is not None:
@@ -3758,6 +3807,30 @@ def save_profile(meter, root, destination, history_path, kind, version, script_p
         return
     use_color = wants_color(sys.stderr)
     print("\n" + "\n".join(run_report(result, LINES_AFTER_RUN, use_color)), file=sys.stderr)
+
+
+def add_where_else(result, meter, root):
+    """For Python: the libraries behind the time on no line, and a server's busiest functions."""
+    sampled_total = getattr(meter, "sampled_total", 0)
+    if not sampled_total:
+        return
+    libraries = sorted(meter.seconds_by_library.items(), key=lambda item: -item[1])
+    result["libraries"] = [{"name": name, "share": round(seconds / sampled_total, 4)}
+                           for name, seconds in libraries[:3] if seconds >= 0.02 * sampled_total]
+    if not getattr(meter, "is_server_run", False):
+        return
+    handlers = []
+    ordered = sorted(meter.seconds_by_handler.items(), key=lambda item: -item[1])
+    for (path, number, name), seconds in ordered[:LINES_AFTER_COMPARE]:
+        full_path = os.path.join(root, path)
+        if seconds < 0.02 * sampled_total or not os.path.isfile(full_path):
+            continue
+        with open(full_path, encoding="utf-8", errors="replace") as source:
+            code_lines = split_lines(source.read())
+        code = code_lines[number - 1].strip() if 0 < number <= len(code_lines) else ""
+        handlers.append({"path": path, "line": number, "function": name,
+                         "share": round(seconds / sampled_total, 4), "code": code})
+    result["handlers"] = handlers
 
 
 def startup_report(root, total, cost_by_line):
@@ -3845,6 +3918,11 @@ def run_report(result, limit, use_color=False):
     else:
         heading = f"cost-blame: {total} of CPU time"
     rows = [heading, *line_report(result, limit, use_color)]
+    if result.get("handlers"):
+        rows += ["", "Which of your functions the work was for:"]
+        for handler in result["handlers"]:
+            rows.append(f"  {handler['share']:>4.0%}  {printable(handler['path'])}:{handler['line']}  "
+                        f"{printable(handler['function'])}()  {printable(handler['code'])[:80]}")
     if result["unit"] == "seconds" and result["total"] < SHORT_RUN and not result["is_rough"]:
         rows.append("  This was a short run, so small lines are uncertain. Give it more work.")
     if "price_note" in result:
@@ -3908,9 +3986,13 @@ def line_report(result, limit, use_color=False):
         texts.append(f" {heat} {who}{place:<{widths[3]}}  {code}")
     elsewhere = result["total"] - result["placed"]
     if elsewhere > 0.05 * total:
+        what = "not on a line of your files, such as starting up or clearing memory"
+        if result.get("libraries"):
+            named = ", ".join(f"{printable(library['name'])} {library['share']:.0%}"
+                              for library in result["libraries"])
+            what = f"not on a line of your files. Libraries seen there: {named}"
         texts.append(f"  {format_cost(elsewhere * rate, unit):>{widths[0]}}  "
-                     f"{elsewhere / total:>{widths[1]}.0%}  not on a line of your files, such as "
-                     "starting up or clearing memory")
+                     f"{elsewhere / total:>{widths[1]}.0%}  {what}")
     if result.get("is_rough"):
         texts.append("  Go counts in steps of 10 ms, so this run was too short for exact lines. Give it "
                      "a second or more of work.")
@@ -6017,8 +6099,8 @@ td{height:26px;padding:0 6px;font-size:12px;white-space:nowrap}
 td.cell{min-width:76px;text-align:center;border-radius:4px}
 td.absent{background:repeating-linear-gradient(135deg,transparent 0 5px,#242424 5px 6px)}
 td.heaviest{font-weight:700;box-shadow:0 0 0 2px #fff,0 0 14px 3px var(--glow);position:relative}
-td.code{font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre}
-.code{position:sticky;left:0;z-index:1;box-shadow:0 0 0 2px var(--surface);background:var(--surface);max-width:430px;overflow:hidden;text-overflow:ellipsis}
+td.code{font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+.code{position:sticky;left:0;z-index:1;box-shadow:0 0 0 2px var(--surface);background:var(--surface);max-width:640px;overflow:hidden;text-overflow:ellipsis}
 td.message{max-width:none;padding:12px;white-space:normal}
 tr.removed td.code{color:var(--muted);text-decoration:line-through}
 tfoot td{border-top:1px solid var(--line);height:34px;font-weight:600;text-align:center}
@@ -6041,7 +6123,7 @@ h2{font-size:13px;font-weight:600;margin:0 0 6px}
 .lines code{font:12.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 tr.picked td.code,tr.picked td.number{background:#2c2c2c;color:var(--ink)}
 #tip{position:fixed;z-index:4;max-width:280px;padding:9px 11px;border-radius:8px;background:var(--ink);color:var(--page);font-size:13px;pointer-events:none}
-@media (max-width:599px){.code{max-width:140px}td.code{font-size:11px}td.cell{min-width:66px}td{padding:0 4px}
+@media (max-width:599px){.code{max-width:140px}td.code{font-size:11px;white-space:pre}td.cell{min-width:66px}td{padding:0 4px}
  .lines li>*{grid-template-columns:auto auto minmax(0,1fr);gap:2px 10px}.lines code{grid-column:1/-1}
  .indent{font-size:.4em}}
 </style>

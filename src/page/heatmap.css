@@ -25,8 +25,8 @@ td{height:26px;padding:0 6px;font-size:12px;white-space:nowrap}
 td.cell{min-width:76px;text-align:center;border-radius:4px}
 td.absent{background:repeating-linear-gradient(135deg,transparent 0 5px,#242424 5px 6px)}
 td.heaviest{font-weight:700;box-shadow:0 0 0 2px #fff,0 0 14px 3px var(--glow);position:relative}
-td.code{font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre}
-.code{position:sticky;left:0;z-index:1;box-shadow:0 0 0 2px var(--surface);background:var(--surface);max-width:430px;overflow:hidden;text-overflow:ellipsis}
+td.code{font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+.code{position:sticky;left:0;z-index:1;box-shadow:0 0 0 2px var(--surface);background:var(--surface);max-width:640px;overflow:hidden;text-overflow:ellipsis}
 td.message{max-width:none;padding:12px;white-space:normal}
 tr.removed td.code{color:var(--muted);text-decoration:line-through}
 tfoot td{border-top:1px solid var(--line);height:34px;font-weight:600;text-align:center}
@@ -49,6 +49,6 @@ h2{font-size:13px;font-weight:600;margin:0 0 6px}
 .lines code{font:12.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 tr.picked td.code,tr.picked td.number{background:#2c2c2c;color:var(--ink)}
 #tip{position:fixed;z-index:4;max-width:280px;padding:9px 11px;border-radius:8px;background:var(--ink);color:var(--page);font-size:13px;pointer-events:none}
-@media (max-width:599px){.code{max-width:140px}td.code{font-size:11px}td.cell{min-width:66px}td{padding:0 4px}
+@media (max-width:599px){.code{max-width:140px}td.code{font-size:11px;white-space:pre}td.cell{min-width:66px}td{padding:0 4px}
  .lines li>*{grid-template-columns:auto auto minmax(0,1fr);gap:2px 10px}.lines code{grid-column:1/-1}
  .indent{font-size:.4em}}

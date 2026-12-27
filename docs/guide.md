@@ -99,6 +99,11 @@ It works with what you type during development: `uvicorn`, `flask run`, `fastapi
 because it runs your code in a second process. Gunicorn and other servers with worker processes cannot be
 measured: start the app with one process instead.
 
+**Which request is slow.** For Python, a server's report also lists which of your functions the work was
+for, as a share of the time: `top()  @app.get("/top")  69%`. It is the outermost function of yours that the
+framework called, so with middleware of your own, that is what is named. Time on none of your lines lists
+the libraries seen there.
+
 **Start-up is counted apart.** For Python and Node, what a server spends before it listens, such as on
 imports, is listed on its own and left out of the lines, the total and the dollars.
 

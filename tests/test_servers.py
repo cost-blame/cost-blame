@@ -73,6 +73,19 @@ class ServersTest(RepoTest):
         self.assertEqual(finished.returncode, 0, finished.stderr)
         self.assertGreater(self.handler_share(), 0.6, finished.stderr)
 
+    def test_a_server_says_which_function_the_work_was_for(self):
+        finished = self.burn("--while", self.load, "server.py", "threads")
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        self.assertIn("Which of your functions the work was for:", finished.stderr)
+        self.assertRegex(finished.stderr, r"server\.py:\d+  do_GET\(\)  def do_GET\(self\):")
+
+    def test_time_on_no_line_is_put_down_to_a_library(self):
+        tool = load_tool()
+        self.assertEqual(tool.library_of("/x/lib/python3.13/site-packages/starlette/routing.py"), "starlette")
+        self.assertEqual(tool.library_of("/x/lib/python3.13/json/encoder.py"), "json")
+        self.assertEqual(tool.library_of("/x/lib/python3.13/threading.py"), "threading")
+        self.assertIsNone(tool.library_of("/home/ana/shop/app.py"))
+
     def test_a_stopped_server_still_reports(self):
         for stop, exit_code in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
             server = subprocess.Popen(

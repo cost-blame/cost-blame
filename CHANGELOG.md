@@ -3,6 +3,10 @@
 ## 0.4.0 (2026-12-27)
 
 - Swift, Kotlin and Java.
+- Python servers: the report says which of your functions the work was for, such as each route's.
+- Python: time on none of your lines says which libraries were seen there.
+- Fixed: servers that answer quickly had much of their time on none of your lines.
+- Long lines are shown in full on the heatmap page.
 - Waiting time for Go, Java and Kotlin, and for Rust and Swift on macOS, as for Python.
 - Servers: what starting one costs is shown apart from what its work costs (Python and Node).
 - `git cost-blame read cpu.pprof` shows a CPU profile from a live service on your lines, and agents have it too.

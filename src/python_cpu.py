@@ -202,6 +202,21 @@ class LineTimer:
         return max(0.0, (timed_nanoseconds - normal_nanoseconds) / max(1, self.lines_timed))
 
 
+def library_of(filename):
+    """The library or part of Python a file belongs to, such as "starlette" or "json"."""
+    parts = filename.replace("\\", "/").split("/")
+    for marker in ("site-packages", "dist-packages"):
+        if marker in parts:
+            name = parts[parts.index(marker) + 1]
+            break
+    else:
+        folders = [number for number, part in enumerate(parts) if re.fullmatch(r"python3\.\d+t?", part)]
+        if not folders or folders[-1] + 1 >= len(parts):
+            return None
+        name = parts[folders[-1] + 1]
+    return name[:-len(".py")] if name.endswith(".py") else name
+
+
 class CpuMeter:
     """Samples the CPU time used. Library time is billed to the repo line that called it."""
 
@@ -213,6 +228,11 @@ class CpuMeter:
         self.cost_by_line = defaultdict(float)
         self.total = 0.0
         self.sampled_seconds = 0.0
+        # For samples with none of your lines in them: which library was running.
+        self.seconds_by_library = defaultdict(float)
+        # For each function of yours that a library or framework called: the samples under it.
+        self.seconds_by_handler = defaultdict(float)
+        self.sampled_total = 0.0
         self.shares_by_first_line = {}  # how loops split their cost, by where a sample landed
         self.line_timer = LineTimer(paths, self._split_between_lines)
         self.threads = ThreadSampler(paths, self)
@@ -224,6 +244,10 @@ class CpuMeter:
         if self.startup is None:
             used = (cpu_nanoseconds() - self.process_time_at_start) / 1e9
             self.startup = (used, dict(self.cost_by_line))
+            # What follows is the server's work, so starting up is not part of these.
+            self.seconds_by_library.clear()
+            self.seconds_by_handler.clear()
+            self.sampled_total = 0.0
 
     def _watch_for_listening(self):
         """Notes the moment a server begins to listen.
@@ -270,6 +294,7 @@ class CpuMeter:
         self.last_cpu_time = now
         self.total += elapsed
         repo_frame = self.paths.nearest_frame(frame)
+        self.note_sample(frame, repo_frame, elapsed)
         if repo_frame is None:
             return
         if sys.gettrace() is not None:
@@ -283,6 +308,25 @@ class CpuMeter:
             wanted_nanoseconds = int(3 * elapsed * 1e9)
         clock = time.thread_time_ns if self.uses_thread_clock else None
         self.line_timer.start(repo_frame, wanted_nanoseconds, clock=clock)
+
+    def note_sample(self, frame, repo_frame, seconds):
+        """Notes which library ran, or which of your functions the work was for."""
+        self.sampled_total += seconds
+        if repo_frame is None:
+            library = library_of(frame.f_code.co_filename)
+            if library is not None:
+                self.seconds_by_library[library] += seconds
+            return
+        handler = None
+        while repo_frame is not None:
+            code = repo_frame.f_code
+            if code.co_name != "<module>" and self.paths.lookup(code.co_filename) is not None:
+                handler = code  # the outermost one wins
+            repo_frame = repo_frame.f_back
+        if handler is not None:
+            # A function's first line is its decorator, which is where a route is written.
+            path = self.paths.lookup(handler.co_filename)
+            self.seconds_by_handler[(path, handler.co_firstlineno, handler.co_name)] += seconds
 
     def _note_if_listening(self):
         # For servers that listen without Python's own sockets, such as uvicorn with uvloop.

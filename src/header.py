@@ -129,7 +129,7 @@ RAMPS_256 = {
     "mem": [53, 54, 55, 91, 127, 133, 168, 167, 173, 209, 215, 221, 226],
     "dollars": [22, 28, 34, 70, 106, 148, 142, 178, 214, 208, 202, 160, 196],
 }
-THREAD_SAMPLE_SECONDS = 0.005
+THREAD_SAMPLE_SECONDS = 0.001  # short, or a quick request is over before it is seen
 THREAD_SWITCH_SECONDS = 0.0001  # how long a thread keeps its turn while being measured
 CELL_WIDTH = 10
 NARROWEST_CODE = 20

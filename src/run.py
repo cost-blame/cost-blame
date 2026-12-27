@@ -169,6 +169,9 @@ def result_for_json(result, limit=MOST_LINES_REPORTED):
         answer["note"] = result["note"]
     if "startup" in result:
         answer["startup"] = result["startup"]
+    for name in ("libraries", "handlers"):
+        if result.get(name):
+            answer[name] = result[name]
     if "waiting" in result:
         answer["waiting"] = result["waiting"]
     if "page" in result:

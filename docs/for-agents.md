@@ -40,7 +40,8 @@ Do not guess it for them.
 A CPU profile from production (pprof)? `git-cost-blame read cpu.pprof` shows it on the lines, running nothing.
 
 A server? `git-cost-blame --while "curl -s localhost:8000/report" uvicorn app:app` starts it, runs the command
-in quotes and stops it. Use that in step 2 and 3, with enough requests for a second of work.
+in quotes and stops it. Use that in step 2 and 3, with enough requests for a second of work. For a Python
+server, the result also says which functions the work was for (`handlers` in JSON): start there.
 
 Which commit made it slow? `git-cost-blame --commits 5 --yes python app.py`
 

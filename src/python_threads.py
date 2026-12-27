@@ -100,5 +100,6 @@ class ThreadSampler:
         self.cpu_used[ident] = used
         self.meter.total += seconds
         repo_frame = self.paths.nearest_frame(frame)
+        self.meter.note_sample(frame, repo_frame, seconds)
         if repo_frame is not None:
             self.meter._charge(line_of(repo_frame), seconds)
