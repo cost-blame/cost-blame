@@ -127,7 +127,8 @@ Many profilers blame the wrong line. Python, for example, often reports the end 
 of the slow line inside it, and Node's standard profile can give a library's line number as yours.
 cost-blame works around both.
 
-To check, programs time their own lines, and we compare. The worst miss of any line, in five runs:
+To check, programs time their own lines, and we compare. The worst miss of any line in the main thread, in
+five runs:
 
 | | macOS | Linux |
 |---|---|---|
@@ -138,7 +139,8 @@ To check, programs time their own lines, and we compare. The worst miss of any l
 
 So a line that really takes 30% of the time shows as 28% to 32% in most of them. Go loses some
 samples on macOS. Tight Python loops of very cheap lines are harder: there we have seen misses of
-7 points on Python 3.13 and 17 on 3.9. Run it yourself: `python3 accuracy/check.py`.
+7 points on Python 3.13 and 17 on 3.9. Python lines in other threads can miss by about 25 points when one
+library call runs for a long time. Run it yourself: `python3 accuracy/check.py`.
 
 For memory, cost-blame shows what a line still held at the peak, not everything it ever asked for.
 
@@ -187,6 +189,8 @@ The reason is printed next to it. The usual ones:
   On Linux, a read with a timeout can now and then fail with "Interrupted" while it is measured.
   `git cost-blame` keeps its build in `.git/cost-blame/cargo-target`, which you can delete at any time.
 - In Node, a function too large for V8 to optimize can be billed to the line that calls it.
+- In Python, lines that run in other threads are less exact than in the main one: a single long call, such as
+  turning a large object into JSON, can be billed to a line after it. Totals are not affected.
 - A single slow Python operation that runs only once, such as adding two huge lists, can be billed
   to a line just after it.
 - Real cloud bills. Dollars are an estimate from CPU time. For electricity, only about 20 common

@@ -32,7 +32,12 @@ class RepoPaths:
 
 
 def line_of(frame):
-    return (frame.f_code.co_filename, frame.f_lineno)
+    line_number = frame.f_lineno
+    # A Jinja template runs as generated Python, whose line numbers are not the template's.
+    template = frame.f_globals.get("__jinja_template__")
+    if template is not None and line_number:
+        line_number = template.get_corresponding_lineno(line_number)
+    return (frame.f_code.co_filename, line_number)
 
 
 def cpu_nanoseconds():
@@ -51,26 +56,21 @@ class LineTimer:
     loop. The line a sample lands on is often not the line that used the time.
     """
 
-    def __init__(self, paths, when_finished, overhead=None, now=None):
+    def __init__(self, paths, when_finished):
         self.paths = paths
-        # With several threads, time waiting for another thread must not count, so their lines
-        # are timed by the CPU time of the thread alone.
-        self.now = now or time.perf_counter_ns
         self.active = False
-        self.overhead = overhead or 0.0
+        self.overhead = 0.0
         self.when_finished = lambda: None
-        if overhead is None:
-            self.overhead = statistics.median(self._measure_overhead() for _ in range(9))
+        self.overhead = statistics.median(self._measure_overhead() for _ in range(9))
         self.when_finished = when_finished
 
-    def start(self, frame, wanted_nanoseconds, cpu_used=None, clock=None):
-        """Times from now on. cpu_used is given to start the timing of another thread.
+    def start(self, frame, wanted_nanoseconds, clock=None):
+        """Times from now on.
 
-        With several threads, clock counts the CPU time of the thread being timed alone.
+        With several threads, clock counts the CPU time of this thread alone.
         """
         self.clock = clock or cpu_nanoseconds
-        self.active = False  # another thread must not report a line before this is all set up
-        self.is_own_thread = cpu_used is None
+        self.active = False
         self.first_line = line_of(frame)
         # Unknown at first: this line is already under way, and switching timing on is slow.
         self.current_line = None
@@ -84,17 +84,15 @@ class LineTimer:
         self.lines_timed = 0
         self.traced_frames = []
         self.already_counted = 0  # nanoseconds accounted for since cpu_checked
-        self.cpu_checked = self.clock() if cpu_used is None else cpu_used
-        self.started = self.paused = self.resumed = self.now()
+        self.cpu_checked = self.clock()
+        self.started = self.paused = self.resumed = time.perf_counter_ns()
         self.active = True
         while frame is not None:
             if self.paths.lookup(frame.f_code.co_filename) is not None:
                 frame.f_trace = self._on_line
                 self.traced_frames.append(frame)
             frame = frame.f_back
-        # Another thread has its tracer already, and it passes calls on to this one.
-        if self.is_own_thread:
-            sys.settrace(self._on_call)
+        sys.settrace(self._on_call)
 
     def _add_time(self, now):
         if self.current_line is None:
@@ -123,15 +121,15 @@ class LineTimer:
             # A test or debugger saved this tracer while timing, and put it back later.
             sys.settrace(None)
             return None
-        self._add_time(self.now())
+        self._add_time(time.perf_counter_ns())
         is_repo_code = self.paths.lookup(frame.f_code.co_filename) is not None
         if is_repo_code and line_of(frame) == self.first_line:
             self.is_loop = True  # a function that is called again and again
-        self.resumed = self.now()
+        self.resumed = time.perf_counter_ns()
         return self._on_line if is_repo_code else None
 
     def _on_line(self, frame, event, _argument):
-        now = self.now()
+        now = time.perf_counter_ns()
         if not self.active:
             return None
         self._add_time(now)
@@ -163,18 +161,17 @@ class LineTimer:
         if self.lines_timed >= MOST_LINES_TIMED:
             self.finish()
             return None
-        self.resumed = self.now()
+        self.resumed = time.perf_counter_ns()
         return self._on_line
 
     def finish_early(self):
-        # Only its own thread can read the clock that the line under way is timed with.
-        if self.is_own_thread and sys.gettrace() == self._on_call:
-            self._add_time(self.now())
+        if sys.gettrace() == self._on_call:
+            self._add_time(time.perf_counter_ns())
         self.finish()
 
     def finish(self):
         # Leaves it alone if the script has since installed a tracer of its own.
-        if self.is_own_thread and sys.gettrace() == self._on_call:
+        if sys.gettrace() == self._on_call:
             sys.settrace(None)
         self.active = False
         for frame in self.traced_frames:
@@ -195,9 +192,9 @@ class LineTimer:
         # Named as if it were in the repo, so that its lines get timed.
         program = compile(code, os.path.join(self.paths.root, "timing check"), "exec")
         exec(program, {})
-        started = self.now()
+        started = time.perf_counter_ns()
         exec(program, {})
-        normal_nanoseconds = self.now() - started
+        normal_nanoseconds = time.perf_counter_ns() - started
         self.start(sys._getframe(), LINE_TIMING_NANOSECONDS)
         exec(program, {})
         self.finish()
@@ -279,10 +276,7 @@ class CpuMeter:
         self.total += timer.seconds_before_timing
         for line, seconds in seconds_by_line.items():
             self._charge(line, seconds)
-        # Another thread can move on between the look at it and the start of its timing. Then the
-        # line it was seen on is not the one that was timed, so go by what was timed.
-        moved_on = not timer.is_own_thread and not timer.is_loop
-        if (timer.is_loop or moved_on) and timed_seconds > 0:
+        if timer.is_loop and timed_seconds > 0:
             shares = {line: seconds / timed_seconds for line, seconds in seconds_by_line.items()}
             self.shares_by_first_line[timer.first_line] = shares
         # At the end of a loop there is no next lap to time, so use the split seen earlier.
@@ -305,7 +299,8 @@ class CpuMeter:
             self.line_timer.finish_early()
         self.threads.stop()
         if self.threads.has_threads:
+            # Threads too short to be seen are in the program's CPU time, but in no sample.
             used = (cpu_nanoseconds() - self.process_time_at_start) / 1e9
-            self.total = max(self.total, used)
+            self.total = max(self.total, used - self.threads.watcher_seconds)
 
 

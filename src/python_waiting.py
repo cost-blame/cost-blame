@@ -44,7 +44,8 @@ class WaitWatcher:
             frame = self.paths.nearest_frame(frame)
             previous, line = line, None
             if frame is not None and frame.f_lineno:
-                line = (self.paths.lookup(frame.f_code.co_filename), frame.f_lineno)
+                filename, line_number = line_of(frame)
+                line = (self.paths.lookup(filename), line_number)
             # On the same line both times, so that a line that only just began is not blamed.
             if line is not None and line == previous and used < MOSTLY_WAITING * elapsed:
                 self.seconds_by_line[line] += elapsed - used

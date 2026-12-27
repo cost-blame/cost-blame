@@ -7,6 +7,8 @@
 - `uvicorn`, `flask run`, `fastapi`, `npm run dev` and `manage.py runserver` work as typed, with
   auto-reload off while measuring.
 - Python work done in other threads is billed to its own lines.
+- Fixed: a Flask app with debug mode set in `.flaskenv` was not measured.
+- Fixed: lines of HTML templates got wrong line numbers.
 
 ## 0.2.1 (2026-12-27)
 

@@ -233,7 +233,7 @@ network, a database or a sleep is listed too, apart from CPU time.
 
 ## Good to know
 
-- **Measured, not guessed.** Worst miss: 1 to 7 points, by language. [Accuracy](docs/guide.md#how-accurate-is-it).
+- **Measured, not guessed.** Worst miss: 1 to 7 points, by language, in a program's main thread. [Accuracy](docs/guide.md#how-accurate-is-it).
 - **It really runs your program**, more than once. Use it on code you trust, and not on anything that sends,
   deletes or charges. Old commits run in a temporary copy, so your files are not touched.
 - **Nothing leaves your computer.** No account, no telemetry. [What goes online, and when](docs/guide.md#is-it-safe).

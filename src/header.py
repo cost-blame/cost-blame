@@ -124,8 +124,7 @@ RAMPS_256 = {
     "dollars": [22, 28, 34, 70, 106, 148, 142, 178, 214, 208, 202, 160, 196],
 }
 THREAD_SAMPLE_SECONDS = 0.005
-# A timing of another thread that runs this much CPU time has met one long call, so it ends.
-MOST_CPU_WHILE_TIMING_NANOSECONDS = 100_000_000
+THREAD_SWITCH_SECONDS = 0.0001  # how long a thread keeps its turn while being measured
 CELL_WIDTH = 10
 NARROWEST_CODE = 20
 SHORT_GO_RUN = 0.5  # seconds: fewer than 50 samples

@@ -89,16 +89,30 @@ def use_typed_command(options):
         options.target, options.target_arguments = words[0], words[1:]
 
 
+def is_flask_debug_set():
+    """Whether debug mode, which reloads, is switched on outside the command."""
+    values = [os.environ.get("FLASK_DEBUG", "")]
+    for name in (".flaskenv", ".env"):
+        if os.path.isfile(name):
+            with open(name, encoding="utf-8", errors="replace") as source:
+                values += re.findall(r"^\s*(?:export\s+)?FLASK_DEBUG\s*=\s*(\S+)", source.read(), re.MULTILINE)
+    return any(value.strip("\"'").lower() in ("1", "true", "yes", "on") for value in values)
+
+
 def keep_in_one_process(options):
     """Switches off automatic reloading, which would run your code in a process not measured."""
     words = list(options.target_arguments)
     name = options.target if options.module else os.path.basename(options.target)
     if name == "uvicorn":
         words = [word for word in words if word != "--reload"]
-    elif name == "flask" and "run" in words and ("--reload" in words or "--debug" in words):
+    elif name == "flask" and "run" in words:
+        # Debug mode can also be on in a .flaskenv file, so this is always said.
+        is_reload_asked_for = "--reload" in words or "--debug" in words or is_flask_debug_set()
         words = [word for word in words if word != "--reload"]
         if "--no-reload" not in words:
             words.append("--no-reload")
+        if not is_reload_asked_for:
+            options.target_arguments = words
     elif name == "fastapi" and words[:1] == ["dev"] and "--no-reload" not in words:
         words = [*(word for word in words if word != "--reload"), "--no-reload"]
     elif name in ("django", "manage.py") and words[:1] == ["runserver"]:

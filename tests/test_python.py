@@ -421,6 +421,25 @@ class MemrayTest(MemoryTest):
         lines = self.profile("mem")["files"]["work.py"]["lines"]
         self.assertEqual([round(lines[number] / 1e6) for number in "124"], [54, 30, 10])
 
+    def test_measuring_a_thread_does_not_slow_it_down(self):
+        self.write("work.py", (
+            "import threading, time\n"
+            "def work():\n"
+            "    started = time.thread_time()\n"
+            "    for _ in range(40):\n"
+            "        total = 0\n"
+            "        for n in range(200_000):\n"
+            "            total += n % 7\n"
+            "    print('seconds', time.thread_time() - started)\n"
+            "thread = threading.Thread(target=work)\n"
+            "thread.start(); thread.join()\n"))
+        result = self.burn("work.py")
+        own_seconds = float(result.stdout.split("seconds")[1].split()[0])
+        profile = self.profile("cpu")
+        self.assertLess(profile["total"], own_seconds * 1.3, result.stderr)
+        lines = profile["files"]["work.py"]["lines"]
+        self.assertGreater(lines.get("6", 0) + lines.get("7", 0), own_seconds * 0.7, result.stderr)
+
     def test_the_program_gets_its_own_packages_and_threads_count(self):
         self.write("typing_extensions.py", "mine = True\n")
         self.write("work.py", (
