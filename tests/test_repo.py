@@ -1,6 +1,7 @@
 """That the repository is in order."""
 import html
 import os
+import re
 import runpy
 import unittest
 
@@ -26,6 +27,14 @@ class RepoFilesTest(unittest.TestCase):
         for command in ("app.py", "app.ts", "node app.js", "go run", "cargo run", "swift run", "app.kt",
                         "java -jar", "git-cost-blame read"):
             self.assertIn(command, for_agents)
+
+    def test_every_tab_of_the_website_is_a_page_with_the_same_tabs_and_itself_marked(self):
+        pages = ("index.html", "features.html", "servers.html", "install.html")
+        links = ("./", "features.html", "servers.html", "install.html")
+        for page, own_link in zip(pages, links):
+            tabs = self.read(f"docs/{page}").split('<div class="tabs">')[1].split("</div>")[0]
+            self.assertEqual(re.findall(r'href="([^"]*)"', tabs), list(links), page)
+            self.assertEqual(re.findall(r'href="([^"]*)" aria-current="page"', tabs), [own_link], page)
 
     def read(self, path):
         with open(os.path.join(ROOT, path), encoding="utf-8") as source:
