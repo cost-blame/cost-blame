@@ -56,7 +56,7 @@ import warnings
 import zipfile
 from collections import defaultdict
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 MCP_SERVER_INFO = {"name": "cost-blame", "version": VERSION}
 GITHUB_REPO = "cost-blame/cost-blame"
 SAMPLE_SECONDS = 0.005

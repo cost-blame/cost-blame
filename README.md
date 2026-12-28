@@ -205,7 +205,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: cost-blame/cost-blame@v0.4.0
+      - uses: cost-blame/cost-blame@v0.4.1
         with:
           run: python bench.py   # what to measure
           # runs-a-month: 5000000   # with machine: what the change costs a month

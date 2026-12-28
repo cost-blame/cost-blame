@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 (2026-12-27)
 
 - Fixed: on a busy Linux computer, the time a Node program spent reading files could be left out.
 
