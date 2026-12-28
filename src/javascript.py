@@ -171,8 +171,9 @@ def charge_v8_logs(logs, cpu_seconds, reader):
     in_system_seconds = sum(tick["elapsed"] for tick in in_system) / 1e6
     if cpu_seconds is not None and unclear:
         unclear_seconds = sum(tick["elapsed"] for tick in unclear) / 1e6
-        if in_system_seconds + unclear_seconds <= 1.1 * (cpu_seconds - worked_seconds):
-            # The program really used that much CPU time, so it was working and not waiting.
+        # Where the program's CPU time covers at least half of it, it was mostly working and not
+        # waiting: a busy computer makes the same work take longer. It is then scaled to that CPU time.
+        if in_system_seconds + unclear_seconds <= 2 * (cpu_seconds - worked_seconds):
             in_system += unclear
             in_system_seconds += unclear_seconds
     running_share = 1.0

@@ -172,6 +172,23 @@ class OtherLanguagesTest(RepoTest):
         self.assertAlmostEqual(charged["read"], 0.296, places=3)
         self.assertAlmostEqual(charged["loop"], 0.104, places=3)
 
+    def test_node_keeps_file_reading_when_the_computer_is_busy(self):
+        # Linux often cannot say whether a sample landed in a read or in a wait. The CPU used can.
+        def charged_for(unclear_milliseconds):
+            def tick(activity, milliseconds, line):
+                return {"activity": activity, "elapsed": milliseconds * 1000, "state": 0, "calls": [line]}
+            log = mock.Mock(files=set(), listening_at=None, ticks=(
+                [tick("running", 1, "loop")] * 100 + [tick("unclear", unclear_milliseconds, "call")]))
+            charged = defaultdict(float)
+            reader = mock.Mock(total=0.4, source_files=set(), startup=None)
+            reader.charge = lambda calls, seconds: charged.__setitem__(calls[0], charged[calls[0]] + seconds)
+            load_tool().charge_v8_logs([log], 0.4, reader)
+            return charged["call"]
+        # Reading that was slowed by other programs: 0.36 s on the clock, 0.3 s of CPU.
+        self.assertAlmostEqual(charged_for(360), 0.3, places=3)
+        # Mostly waiting: the CPU that is left over is far too little, so none of it is billed.
+        self.assertEqual(charged_for(1000), 0)
+
     @needs("node")
     def test_node_bills_reading_files(self):
         self.write("read.js", (

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: on a busy Linux computer, the time a Node program spent reading files could be left out.
+
 ## 0.4.0 (2026-12-27)
 
 - Swift, Kotlin and Java.
