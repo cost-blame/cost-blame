@@ -351,7 +351,8 @@ class MemoryTest(RepoTest):
             "del big\n"
             "time.sleep(0.2)\n"))
         self.burn("run", "--mem", "work.py")
-        self.assertAlmostEqual(self.profile("mem")["total"] / 1024 / 1024, 40, delta=1)
+        # Python may reserve one more 1 MB block for its own small objects while the program runs.
+        self.assertAlmostEqual(self.profile("mem")["total"] / 1024 / 1024, 40, delta=2)
         self.write("work.py", "len(bytearray(40 * 1024 * 1024))\n")
         self.check_short_spike(self.burn("run", "--mem", "work.py"))
 
