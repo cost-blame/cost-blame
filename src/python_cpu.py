@@ -240,8 +240,23 @@ class CpuMeter:
         self.startup = None  # what was spent before the program listened for connections
         self.original_listen = socket.socket.listen
 
+    def _charge_what_start_up_used_last(self):
+        """Books the time since the last sample, which would otherwise count as the server's work."""
+        if threading.current_thread() is not threading.main_thread():
+            return
+        if self.line_timer.active:
+            self.line_timer.finish_early()
+        now = self._main_cpu_seconds()
+        elapsed = now - self.last_cpu_time
+        self.last_cpu_time = now
+        self.total += elapsed
+        repo_frame = self.paths.nearest_frame(sys._getframe())
+        if repo_frame is not None:
+            self._charge(line_of(repo_frame), elapsed)
+
     def _note_listening(self):
         if self.startup is None:
+            self._charge_what_start_up_used_last()
             used = (cpu_nanoseconds() - self.process_time_at_start) / 1e9
             self.startup = (used, dict(self.cost_by_line))
             # What follows is the server's work, so starting up is not part of these.

@@ -6,6 +6,7 @@ import socket
 import subprocess
 import sys
 import time
+from unittest import mock
 
 from tests.helpers import TOOL, RepoTest, load_tool
 
@@ -85,6 +86,16 @@ class ServersTest(RepoTest):
         self.assertEqual(tool.library_of("/x/lib/python3.13/json/encoder.py"), "json")
         self.assertEqual(tool.library_of("/x/lib/python3.13/threading.py"), "threading")
         self.assertIsNone(tool.library_of("/home/ana/shop/app.py"))
+
+    def test_looking_for_a_listening_socket_leaves_no_file_open(self):
+        tool = load_tool()
+        ours, theirs = socket.socketpair()
+        self.addCleanup(ours.close)
+        self.addCleanup(theirs.close)
+        open_before = len(os.listdir("/dev/fd"))
+        with mock.patch("socket.socket", side_effect=OSError("cannot be inspected")):
+            self.assertFalse(tool.is_listening_socket(ours.fileno()))
+        self.assertEqual(len(os.listdir("/dev/fd")), open_before)
 
     def test_a_stopped_server_still_reports(self):
         for stop, exit_code in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):

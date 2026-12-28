@@ -48,7 +48,13 @@ def is_listening_socket(descriptor):
         if not stat.S_ISSOCK(os.fstat(descriptor).st_mode):
             return False
         # A copy, so that closing it leaves the program's own socket open.
-        with socket.socket(fileno=os.dup(descriptor)) as copy:
+        copy_number = os.dup(descriptor)
+        try:
+            copy = socket.socket(fileno=copy_number)
+        except OSError:
+            os.close(copy_number)  # this is asked many times a second, so a leak fills up fast
+            raise
+        with copy:
             is_internet = copy.family in (socket.AF_INET, socket.AF_INET6)
             if not is_internet or copy.type != socket.SOCK_STREAM:
                 return False
@@ -65,7 +71,11 @@ def has_listening_socket():
     # Making a socket object applies this setting to it, which would change the program's own.
     if socket.getdefaulttimeout() is not None:
         return False
-    return any(is_listening_socket(int(name)) for name in os.listdir("/dev/fd"))
+    try:
+        names = os.listdir("/dev/fd")
+    except OSError:  # the program has as many files open as it may; it must not fail because of the look
+        return False
+    return any(is_listening_socket(int(name)) for name in names)
 
 
 def process_and_children(process_id):

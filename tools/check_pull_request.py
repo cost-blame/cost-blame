@@ -146,8 +146,9 @@ def comment(description, verdict):
             # Nothing changed is not worth a notification.
             github("POST", f"{repository}/issues/{number}/comments", body)
     except (urllib.error.URLError, OSError, ValueError, KeyError) as error:
-        print(f"::notice title=cost-blame::{escape(f'Could not comment on the pull request ({error}). '
-              'Give the job permissions: pull-requests: write. The result is in the job summary.')}")
+        reason = (f"Could not comment on the pull request ({error}). Give the job permissions: "
+                  "pull-requests: write. The result is in the job summary.")
+        print(f"::notice title=cost-blame::{escape(reason)}")
 
 
 def annotate(level, result):
